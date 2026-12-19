@@ -297,7 +297,9 @@ static int parse_deps(config_t *cfg, int idx, service_t *s, const char *key,
     const dep_kind_t kind =
         !strcmp(key, "depends-on")  ? DT_REQUIRES :
         !strcmp(key, "depends-ms")  ? DT_MILESTONE :
-        !strcmp(key, "waits-for")   ? DT_WAITS : DT_AFTER;
+        !strcmp(key, "waits-for")   ? DT_WAITS   :
+        !strcmp(key, "depends-soft")? DT_SOFT    :
+        !strcmp(key, "prepared-by") ? DT_PREPARED : DT_AFTER;
 
     int added = 0;
     const char *q = v;
@@ -408,6 +410,7 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
      * svcmgr_run 启动时会对每个服务调一次 prepare，写那边就等于
      * 把刚读进来的 run-as 悄悄清成"没配"。 */
     s->pid_file         = NULL;
+    s->smooth           = 0;
     s->chain_to         = NULL;
     s->run_uid          = (uid_t)-1;
     s->run_gid          = (gid_t)-1;
@@ -852,6 +855,15 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             s->nofile_soft = a;
             s->nofile_hard = b;
 
+        } else if (!strcmp(k, "smooth-recovery")) {
+            if (!strcmp(v, "yes") || !strcmp(v, "true"))       s->smooth = 1;
+            else if (!strcmp(v, "no") || !strcmp(v, "false"))  s->smooth = 0;
+            else {
+                perr(err, errlen, fname, lineno,
+                     "smooth-recovery 只接受 yes/true/no/false");
+                return -EINVAL;
+            }
+
         } else if (!strcmp(k, "restart")) {
             if (!strcmp(v, "never"))        s->restart = RS_NEVER;
             else if (!strcmp(v, "on-fail")) s->restart = RS_ON_FAIL;
@@ -977,7 +989,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "after") || !strcmp(k, "before") ||
                    !strcmp(k, "depends-on") || !strcmp(k, "waits-for") ||
-                   !strcmp(k, "depends-ms")) {
+                   !strcmp(k, "depends-ms") || !strcmp(k, "depends-soft") ||
+                   !strcmp(k, "prepared-by")) {
             if (parse_deps(cfg, idx, s, k, v, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
 

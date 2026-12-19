@@ -995,6 +995,28 @@ static void t_more_keys(void)
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
                  "chain-to = /sbin/a\nchain-to = /sbin/b\n", err, sizeof err) == -EINVAL);
 
+    /* ---- smooth-recovery / prepared-by / depends-soft ---- */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "smooth-recovery = yes\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].smooth == 1);
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "smooth-recovery = false\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].smooth == 0);
+    /* 只认四个词：yes/no/true/false。'1' 之类不收 —— 猜一个真值出来
+     * 比报错更糟，配置里写错了会静默生效 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "smooth-recovery = 1\n", err, sizeof err) == -EINVAL);
+
+    /* 两种新依赖类型都要落到对的 kind 上：写错一个词就变成普通 after，
+     * 而 after 不拦、不连坐、也不拉起 —— 差别在运行时才看得见，
+     * 到那时才发现就晚了。 */
+    OK(cfg_parse(&cfg, 0, "m",
+                 "type = process\ncommand = /bin/sleep 1\n"
+                 "depends-soft = b\nprepared-by = c\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].ndeps == 2);
+    OK(cfg.svcs[0].dep_kind[0] == DT_SOFT);
+    OK(cfg.svcs[0].dep_kind[1] == DT_PREPARED);
+
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
     if (system(cmd) != 0) printf("SKIP  清理失败\n");

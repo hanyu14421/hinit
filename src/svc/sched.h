@@ -8,6 +8,8 @@
 /* 启动。幂等：已在 UP/STARTING/STOPPING 时直接返回 0。
  * exec 失败时置 FAILED 并算好退避。 */
 int      pilot_start(service_t *s, uint64_t now);
+/* smooth-recovery：名义 UP 但没有进程时就地重拉，状态不动。 */
+int      pilot_recover(service_t *s, uint64_t now);
 
 /* 收尸后调用。把 (退出状态, 当前态, 重启策略) 转换成唯一的下一个状态。 */
 void     pilot_on_exit(service_t *s, int status, uint64_t now);

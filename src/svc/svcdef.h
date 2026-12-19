@@ -92,6 +92,14 @@ typedef enum {
      * dinit 的 MILESTONE，判定见 service.h 的 is_hard()：
      * REGULAR || PREPARED_BY || (MILESTONE && waiting_on)。 */
     DT_MILESTONE,
+    /* soft：像 waits-for 一样"失败不连坐"，但连等都不等 —— 依赖并行起，
+     * 我按自己的节奏起。dinit 的 SOFT 只在内部枚举里，服务文件没有语法入口；
+     * 这里给了 depends-soft 键，属于扩展，不是对齐。 */
+    DT_SOFT,
+    /* prepared-by：硬依赖（等、连坐都和 depends-on 一样），
+     * 唯一区别是"我要重启，准备工作也得重来一遍" —— 依赖跟着重启。
+     * 用在"重启前必须清掉运行时状态"的场景。 */
+    DT_PREPARED,
 } dep_kind_t;
 
 /*
@@ -205,6 +213,20 @@ typedef struct service {
      * 或者把控制权交给下一个 init。只有 PID 1 模式下有意义 ——
      * 用户实例里 base 都没有，更谈不上"交给下一个"。 */
     const char *chain_to;
+
+    /* smooth-recovery：意外退出就地重拉，状态不变、依赖者不动。
+     * 只对 process / bgprocess 有效；oneshot 没有"意外退出"这回事，
+     * scripted 的重拉等于重跑脚本，语义上就是普通 restart。 */
+    int smooth;
+
+    /* 运行期：起过至少一次。prepared-by 靠它区分"首次启动"（准备工作还没做过，
+     * 不用重做）和"重启"（准备工作必须重来）。 */
+    int ever_up;
+
+    /* 运行期：prepared-by 的传播已经发出去了，正在等准备工作停干净。
+     * 没有它，reconcile 每一轮都会重新发一次停止请求 —— 准备服务永远
+     * 停在 STOPPING 里反复重启。 */
+    int prep_pending;
 
     /* ---- 身份与限额 ----
      * 全在 exec 之前落进子进程，由 prim 的 child_limits() 统一执行。

@@ -118,6 +118,17 @@ restart-delay = 500
 | `stop-timeout` | `3000` | 毫秒，超时后 SIGKILL |
 | `start-timeout` | `60000` | 毫秒，仅 `oneshot`，0 = 不限 |
 | `term-signal` | `SIGTERM` | 停止信号，支持 `SIGTERM` `SIGINT` `SIGQUIT` `SIGHUP` `SIGUSR1` `SIGUSR2` `SIGKILL` |
+| `smooth-recovery` | `no` | `yes`：进程意外退出就地重拉，状态不变、依赖者不动 |
+
+`smooth-recovery` 和 `restart` 不是一回事，是两种不同的承诺：
+
+- `restart` 走完整循环 —— 进程死 → STOPPING → DOWN → STARTING → UP。**依赖者看得见**，
+  硬依赖会跟着停一下再起。
+- `smooth-recovery` 不走状态机 —— 进程死 → 状态原地保持 UP → 退避后换一个进程。
+  **依赖者什么都看不见**，pid 换了，`restarts` 加一，表里仍是 up。
+
+只对 `process` / `bgprocess` 有效。重启上限照样管（`restart-max` 到顶必须降级落 DOWN ——
+一个永远起不来的服务挂在 UP 上比停机更糟，依赖者会一直以为后端在）。
 
 **输出与环境**
 
@@ -140,6 +151,8 @@ restart-delay = 500
 | `depends-on` | 硬依赖：它起不来我不起，它停我也停 |
 | `waits-for` | 软依赖：等它出结果，好坏都放行 |
 | `depends-ms` | 里程碑：启动时是硬依赖，它 up 之后转成软依赖 |
+| `depends-soft` | 并行：不等它、不连坐，但会把它一起拉起来 |
+| `prepared-by` | 硬依赖 + 重启传播：我重启，它也得重做一遍 |
 
 三个都可以加 `.d` 后缀指向一个目录，目录里每个文件名算一条依赖（文件内容不看）：
 
@@ -149,6 +162,30 @@ waits-for.d  = app.d
 ```
 
 装包时丢一个空文件进去、卸包时删掉，主配置不用改。目录里指向不存在的服务只警告，不阻止启动；手写的依赖名字写错直接拒绝启动。
+
+`depends-soft` 和 `after` 的差别只在语义，不在运行时：`after` 只说"排在它后面"，
+不建立依赖关系；`depends-soft` 是"我要它"，起我的时候会把它一起提起来，
+只是不等它、它失败也不连坐。dinit 里 SOFT 只存在于内部枚举，服务文件没有语法入口
+（只能运行时通过控制面加），所以这个键是 hinit 的扩展。
+
+`prepared-by` 用于"重启前必须重做准备工作"：干净的运行时状态、临时目录、
+一次性的初始化脚本。它和 `depends-on` 在等待和连坐两侧完全一样，差别只有一条 ——
+**我要重启，它也得重新跑一遍**。判据是"起过至少一次"，首次启动不触发
+（准备工作还没做过，先停一遍等于让它白跑）。最常见的搭配是 oneshot：
+
+```conf
+# prep.conf：清运行时状态
+type = oneshot
+command = /bin/rm -rf /run/myserver
+
+# app.conf：每次重启都要重新清
+type = process
+command = /usr/bin/myserver
+prepared-by = prep
+```
+
+smooth-recovery 的服务不算重启（dinit 明确这一点），所以这一对别和
+`smooth-recovery` 混用：平滑重拉的前提是"没停过"，而 prepared-by 要求"重新准备"。
 
 **身份与限额**
 
@@ -256,10 +293,10 @@ hinitctl halt
 
 ## 和 dinit 的关系
 
-服务文件的语法、依赖的四种语义、`.d` 目录、`internal`、`scripted`、`triggered` 都对齐 dinit 0.19+，可以直接搬大部分 dinit 服务描述。
+服务文件的语法、依赖的语义、`.d` 目录、`internal`、`scripted`、`triggered` 都对齐 dinit 0.19+，可以直接搬大部分 dinit 服务描述。
 
 没做的：`socket-listen` 一类的 socket activation、`smooth-recovery`、`inittab` 兼容、
-每服务独立日志文件、依赖类型 `SOFT` / `PREPARED_BY`。
+每服务独立日志文件。
 
 ## 限制
 

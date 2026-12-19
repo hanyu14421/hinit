@@ -24,37 +24,11 @@ uint64_t pilot_backoff_ms(const service_t *s)
     return v > 60000 ? 60000 : v;
 }
 
-int pilot_start(service_t *s, uint64_t now)
+/* 真正 fork/exec 的那一半。pilot_start 之外，smooth 重拉也走这里 ——
+ * 两条路的分歧只在"状态位动不动"和"失败后降不降级"，所以用 recovering 分开，
+ * 而不是把 40 行 cgroup/限额/握手拷一份。 */
+static int spawn_now(service_t *s, uint64_t now, int recovering)
 {
-    if (s->cur != S_DOWN && s->cur != S_FAILED)
-        return 0;                              /* 幂等 */
-
-    /* 上次的停因到这里作废：又要起了，"上次为什么停"不再是当前问题。 */
-    s->stop_cause = SC_NONE;
-
-    if (s->type == ST_TRIGGERED && !s->triggered) {
-        /* 别人说"起"不算数，得有人 trigger 一次。dinit 的 bring_up() 在这里
-         * 直接返回、什么都不做 —— 服务停在"想起来但没起"的位置，
-         * 和"依赖不满足"是两回事，所以不能借用依赖的理由去表达。
-         * 这里只 return 0，态不动：DOWN 就是"还没起来"的诚实说法。 */
-        return 0;
-    }
-
-    if (s->type == ST_INTERNAL || s->type == ST_TRIGGERED) {
-        /* 没有进程可起。依赖是否满足由 reconcile 判过才调进来，所以这里
-         * 只做一件事：把态推上去。不走 STARTING —— 那个态的语义是
-         * "已 fork，未确认"，internal 根本没有 fork 这一步。
-         * 也不置 done：done 是 oneshot 的"跑完过"，internal 靠 UP 表达就绪，
-         * 停了就该重新算不满足，否则依赖会一直以为它还在。 */
-        if (state_go(&s->cur, W_READY) < 0)
-            return -EPERM;
-        svc_log(s, "up (%s)", s->type == ST_TRIGGERED ? "triggered" : "internal");
-        return 0;
-    }
-
-    if (state_go(&s->cur, W_START) < 0)
-        return -EPERM;
-
     /* 笼子先建好：已存在的目录会被 cgroup_open 清空重建，
      * 否则新 pid 会和上辈子的进程躺在同一个 cgroup 里。 */
     char join[CG_PATH_MAX + 16];
@@ -148,6 +122,20 @@ int pilot_start(service_t *s, uint64_t now)
          * 一个"永不重启"配置被无声地改成了"一直重启"。 */
         const int give_up = (s->restart == RS_NEVER) ||
                             (s->restart_max && s->restarts > s->restart_max);
+        if (recovering) {
+            /* smooth 重拉失败：状态位还是 UP。依赖者看不见任何东西，
+             * 这正是 smooth 的全部意义。只有"再也不试了"那一刻才允许降级 ——
+             * 那时再装作 UP 就是撒谎。 */
+            if (give_up) {
+                (void)state_go(&s->cur, W_GAVE_UP);
+                s->settled = 1;
+                svc_log(s, "smooth respawn failed (%s), giving up", strerror(-r));
+            } else {
+                s->next_ms = now + pilot_backoff_ms(s);
+                svc_log(s, "smooth respawn failed (%s) -> retry", strerror(-r));
+            }
+            return r;
+        }
         if (give_up) {
             /* 一次都没起来过，就不该在 FAILED 上留影子：
              * 从 STARTING 一步落到 DOWN，fail=F_EXEC 记住原因。 */
@@ -166,6 +154,7 @@ int pilot_start(service_t *s, uint64_t now)
 
     s->pid    = p;
     s->pgid   = p;          /* setsid 保证它是组长 */
+    s->ever_up = 1;
     s->fail   = F_NONE;
     /* oneshot 的"启动完成"是"它退出了"。不给它一个期限，一个卡住的 oneshot
      * 会把依赖它的服务永远拖在 DOWN —— 没有日志，没有错误，只有一个不动的表。 */
@@ -182,10 +171,50 @@ int pilot_start(service_t *s, uint64_t now)
         return 0;
     }
 
+    if (recovering) {
+        /* 已经 UP 了，只是换了个进程：不 state_go，依赖者什么都不知道。 */
+        svc_log(s, "recovered (smooth)");
+        return 0;
+    }
     (void)state_go(&s->cur, W_SPAWNED);
     svc_log(s, "started");
     return 0;
 }
+
+int pilot_start(service_t *s, uint64_t now)
+{
+    if (s->cur != S_DOWN && s->cur != S_FAILED)
+        return 0;                              /* 幂等 */
+
+    /* 上次的停因到这里作废：又要起了，"上次为什么停"不再是当前问题。 */
+    s->stop_cause = SC_NONE;
+
+    if (s->type == ST_TRIGGERED && !s->triggered) {
+        /* 别人说"起"不算数，得有人 trigger 一次。dinit 的 bring_up() 在这里
+         * 直接返回、什么都不做 —— 服务停在"想起来但没起"的位置，
+         * 和"依赖不满足"是两回事，所以不能借用依赖的理由去表达。
+         * 这里只 return 0，态不动：DOWN 就是"还没起来"的诚实说法。 */
+        return 0;
+    }
+
+    if (s->type == ST_INTERNAL || s->type == ST_TRIGGERED) {
+        /* 没有进程可起。依赖是否满足由 reconcile 判过才调进来，所以这里
+         * 只做一件事：把态推上去。不走 STARTING —— 那个态的语义是
+         * "已 fork，未确认"，internal 根本没有 fork 这一步。
+         * 也不置 done：done 是 oneshot 的"跑完过"，internal 靠 UP 表达就绪，
+         * 停了就该重新算不满足，否则依赖会一直以为它还在。 */
+        if (state_go(&s->cur, W_READY) < 0)
+            return -EPERM;
+        svc_log(s, "up (%s)", s->type == ST_TRIGGERED ? "triggered" : "internal");
+        return 0;
+    }
+
+    if (state_go(&s->cur, W_START) < 0)
+        return -EPERM;
+
+    return spawn_now(s, now, 0);
+}
+
 
 /* ---- 隔离的两档 ----
  * 有笼子就用笼子，没有就退回进程组。这不是两个功能，是同一个问题的两个精度：
@@ -267,6 +296,14 @@ static void settle_group(service_t *s)
     }
 }
 
+/* smooth 重拉的入口。sched 在退避到期时调它。
+ * 只接受"名义 UP 但没有进程"的服务 —— 别的情况走 pilot_start。 */
+int pilot_recover(service_t *s, uint64_t now)
+{
+    if (!s || !s->smooth || s->cur != S_UP || s->pid > 0) return 0;
+    return spawn_now(s, now, 1);
+}
+
 void pilot_on_exit(service_t *s, int status, uint64_t now)
 {
     s->status = status;
@@ -306,6 +343,34 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         pilot_read_pidfile(s) == 0) {
         s->probe_ms = now + PILOT_PROBE_MS;
         svc_log(s, "main exited, pid-file says %d alive", (int)s->daemon_pid);
+        return;
+    }
+
+    /* smooth-recovery：没进停止流程（cur 还是 UP），进程却没了。
+     *
+     * 状态一个字不动、依赖者什么都不知道，过一会儿就地重拉。这是它和
+     * 普通 restart 的唯一差别：普通 restart 要经过 STOPPING/DOWN，
+     * 依赖者看得见，会跟着停一下再起。
+     *
+     * 必须放在 settle_group 之前：那一步会把笼子拆了、组里剩下的清掉，
+     * 而 smooth 的前提恰恰是"服务没停过"，笼子和组都该原样留着。 */
+    if (s->smooth && s->cur == S_UP &&
+        (s->type == ST_PROCESS || s->type == ST_BGPROCESS)) {
+        s->pgid = 0;               /* 主进程没了，pgid 指向的东西也可能已经被复用 */
+        s->daemon_pid = 0;
+        s->restarts++;
+        /* 重启上限照样管 —— smooth 是"要重启"的声明，不是"无限重启"的许可。
+         * 到了上限就必须降级：一个永远起不来的服务挂在 UP 上，
+         * 比停机更糟，依赖者会一直以为后端在。 */
+        if (s->restart_max && s->restarts > s->restart_max) {
+            (void)state_go(&s->cur, W_GAVE_UP);
+            s->settled = 1;
+            svc_log(s, "exited, smooth recovery gave up (max restarts)");
+            return;
+        }
+        s->next_ms = now + pilot_backoff_ms(s);
+        svc_log(s, "exited (%s), smooth recovery pending",
+                WIFSIGNALED(status) ? "signaled" : "code");
         return;
     }
 
@@ -485,6 +550,11 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
     s->stop_cause       = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
     s->start_deadline_ms = 0;      /* 有人叫它停，启动超时不再有意义 */
     s->stop_deadline_ms = now + (s->stop_timeout_ms ? s->stop_timeout_ms : 3000);
+
+    /* oneshot 被要求停，"跑完过"这件事作废 —— 它的完成状态会被清掉重来
+     * （prepared-by 就靠这个让准备工作真的重做）。不清的话，停掉再起时
+     * 依赖者看到的还是"已经做完了"，准备工作等于没做。 */
+    if (s->type == ST_ONESHOT) s->done = 0;
 
     const int tsig = s->term_sig ? s->term_sig : SIGTERM;
 
