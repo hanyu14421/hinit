@@ -15,6 +15,59 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  chimera:
+    name: chimera / musl / clang only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test with the only compiler it has
+        run: |
+          mkdir -p evidence
+          docker run --rm -v "$PWD:/src" -w /src chimeralinux/chimera:latest sh -euc '
+            apk add --no-cache clang meson ninja musl-devel pkgconf
+
+            # 这个发行版没有 GNU 工具链。跑得通就说明没有偷偷依赖 gcc。
+            if command -v gcc >/dev/null 2>&1; then
+              echo "镜像里出现了 gcc，前提不成立" >&2
+              exit 1
+            fi
+            echo "gcc: absent (期望如此)"
+            command -v clang
+            clang --version | head -1
+
+            for bt in debug release; do
+              dir="bdir/$bt"
+              echo "::group::clang / $bt"
+              CC=clang meson setup "$dir" --buildtype=$bt -Db_lto=true -Dwerror=true
+              CC=clang meson compile -C "$dir" -j2
+              meson test -C "$dir" --print-errorlogs --num-processes 2
+              echo "::endgroup::"
+            done
+
+            echo "::group::static link on musl"
+            CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true
+            CC=clang meson compile -C bdir/static hinit-static
+            if readelf -l bdir/static/hinit-static | grep -q INTERP; then
+              echo "期望静态二进制，却有解释器" >&2
+              exit 1
+            fi
+            echo "static: no PT_INTERP"
+            echo "::endgroup::"
+
+            ./checks/checks.sh .
+            ./checks/layers.sh src
+          ' 2>&1 | tee evidence/chimera.log
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chimera-log
+          path: evidence/chimera.log
+          if-no-files-found: ignore
+
   distro:
     name: ${{ matrix.distro }} / ${{ matrix.arch }} / ${{ matrix.libc }}
     runs-on: ${{ matrix.runner }}
