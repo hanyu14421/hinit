@@ -1,0 +1,109 @@
+project('hinit', 'c',
+  version: '0.1.0',
+  meson_version: '>=1.1',
+  default_options: [
+    'buildtype=debugoptimized',
+    'warning_level=2',        # -Wall -Wextra；不用 3，-Wpedantic 会和 _GNU_SOURCE 打架
+    'werror=true',
+    'c_std=c2x',
+  ])
+
+cc = meson.get_compiler('c')
+
+# C23：`c_std=c2x` 已由 default_options 给定（gcc 11 只认 c2x，gcc 14+ 视为同一标准）。
+# 不再手动加 -std=，避免和 Meson 内置选项打架。
+add_project_arguments('-D_GNU_SOURCE', language: 'c')
+
+
+foreach w : ['-Wshadow', '-Wstrict-prototypes', '-Wmissing-prototypes']
+  if cc.has_argument(w)
+    add_project_arguments(w, language: 'c')
+  endif
+endforeach
+
+inc = include_directories('src')
+
+core_src = files(
+  'src/core/prim.c',
+  'src/core/cgroup.c',
+  'src/core/state.c',
+  'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c',
+  'src/svc/sched.c', 'src/svc/pilot.c',
+  'src/svc/control.c',
+  'src/pid1/svcmgr.c',
+  'src/pid1/init.c',
+  'src/pid1/user.c',
+)
+
+# ---- 产品二进制 ----
+# b_ndebug=false：调试期 assert 就是要炸（state_set 的非法转移靠它立刻暴露）
+hinit = executable('hinit',
+  core_src, 'src/pid1/main.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=false'],
+  install: true)
+
+# ---- 静态版：initramfs / QEMU 当 PID 1 用 ----
+# sanitizer 与 -static 互斥（gcc: "cannot specify -static with -fsanitize=address"），
+# 所以开了 sanitizer 就不出静态版 —— ASan 跑的是测试和动态二进制。
+have_static = get_option('b_sanitize') == 'none' and \
+              cc.links('int main(void){return 0;}', args: '-static')
+if get_option('static_binary') and have_static
+  executable('hinit-static',
+    core_src, 'src/pid1/main.c',
+    include_directories: inc,
+    override_options: ['b_ndebug=false'],
+    link_args: ['-static'],
+    build_by_default: true)
+endif
+
+# ---- hinitctl：控制面客户端 ----
+# 独立二进制，不链接 core_src —— 客户端和服务端之间只有 JSON 这一层契约。
+hinitctl = executable('hinitctl', 'client/hinitctl.c', install: true)
+if have_static
+  executable('hinitctl-static', 'client/hinitctl.c',
+    link_args: ['-static'],
+    build_by_default: true)
+endif
+
+# ---- 测试 ----
+# 两个 target 各自钉死 b_ndebug，不依赖构建类型。
+# 这是 Makefile 双目录做法换成 Meson 后最直接的收益。
+test_state = executable('test_state',
+  'tests/test_state.c', 'src/core/state.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])       # NDEBUG：验证拒绝路径不靠 assert
+
+test_assert = executable('test_assert',
+  'tests/test_assert.c', 'src/core/state.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=false'])      # 强制 assert：验证非法转移会 abort
+
+test_config = executable('test_config',
+  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])
+
+test('state', test_state, suite: 'unit')
+test('config', test_config, suite: 'unit')
+
+test_syntax = executable('test_syntax',
+  'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])
+test('syntax', test_syntax, suite: 'unit')
+
+test_control = executable('test_control',
+  'tests/test_control.c', 'src/svc/control.c', 'src/core/state.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])
+
+test('control', test_control, suite: 'unit')
+
+test('assert', test_assert, suite: 'unit')
+
+# ---- 判据：源码目录跑，不是构建目录 ----
+run_target('check',
+  command: [find_program('sh'), '-c',
+    'cd "@0@" && ./checks/checks.sh . ; ./checks/layers.sh src'
+      .format(meson.current_source_dir())])

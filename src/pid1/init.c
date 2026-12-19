@@ -1,0 +1,180 @@
+#include "pid1/init.h"
+#include "core/prim.h"
+#include "svc/svcdef.h"
+#include "pid1/svcmgr.h"
+#include <dirent.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/reboot.h>
+#include <time.h>
+#include <unistd.h>
+
+static int count_procs(void)
+{
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)))
+        if (e->d_name[0] >= '1' && e->d_name[0] <= '9') n++;
+    closedir(d);
+    return n;
+}
+
+/*
+ * 临时硬编码。将来这三行变成 /etc/hinit.d 里的 oneshot 单元：
+ *
+ *   proc.conf: type = oneshot / command = /bin/mount -t proc proc /proc
+ *   sys.conf:  depends-on = proc
+ *   dev.conf:  depends-on = proc
+ *
+ * 一个必须守住的约束：/proc 要早于 svcmgr。svcmgr 自己不读 /proc
+ * （只用 signalfd/epoll/waitpid/socket），所以 "挂 /proc 的服务" 可以
+ * 由 svcmgr 自己拉起来 —— 鸡生蛋问题不存在。任何人往 svcmgr 里加
+ * "读 /proc" 的代码，这个前提就破了。
+ */
+static void boot_early(void)
+{
+    (void)mount("proc",     "/proc", "proc",     0, NULL);
+    (void)mount("sysfs",    "/sys",  "sysfs",    0, NULL);
+    (void)mount("devtmpfs", "/dev",  "devtmpfs", 0, NULL);
+
+    /* cgroup2：服务的笼子。没有它服务照样跑，只是杀不干净后代 ——
+     * 所以失败必须留痕，不能静默降级。 */
+    if (getenv("HINIT_NO_CGROUP")) {
+        /* 显式要求降级：容器里 cgroup 会干扰宿主、或内核没有 cgroup2 时用。
+         * 降级的精度由 status 的 iso 字段报出来，不靠日志猜。 */
+        fprintf(stderr, "[init] HINIT_NO_CGROUP: cgroup 关闭，服务只靠进程组\n");
+    } else {
+        (void)mkdir("/sys/fs/cgroup", 0755);
+        if (mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL) < 0 && errno != EBUSY)
+            fprintf(stderr, "[init] warn: cgroup2 未挂载（%s），服务降级为进程组\n",
+                    strerror(errno));
+    }
+
+    /* PID 1 下冗余（内核已把孤儿给它），但留着对所有子进程树都生效，
+     * 且如果将来做多级 init，这行就是必需的。 */
+    if (prim_subreaper() < 0)
+        fprintf(stderr, "[init] warn: PR_SET_CHILD_SUBREAPER failed (orphans may escape)\n");
+}
+
+/* kill 之后必须 reap —— 否则僵尸还占着 /proc/<pid> 和 PID 表。
+ * PID 1 没有父进程替它收尸，这一步只能自己做。 */
+static void reap_until_quiet(int max_ms)
+{
+    for (int waited = 0; waited < max_ms; waited += 10) {
+        pid_t p; int st;
+        while (prim_reap(&p, &st) == 0) { }
+        struct timespec ts = { 0, 10 * 1000000 };
+        nanosleep(&ts, NULL);   /* waive:C4 等已 SIGKILL 的子进程死透，有 500ms 上限，不进主循环 */
+    }
+}
+
+NORETURN static void boot_late(int cmd)
+{
+    const int before = count_procs();
+
+    /* 孤儿兜底：只有 PID 1 能这么干（内核排除自己）。
+     * 服务表里的进程在 svcmgr 里已经被 SIGTERM/SIGKILL 干净了，
+     * 这里收拾的是被收养的孙子进程。 */
+    (void)prim_kill(-1, SIGTERM);
+    reap_until_quiet(500);
+
+    (void)prim_kill(-1, SIGKILL);
+    reap_until_quiet(500);
+
+    const int after = count_procs();
+    fprintf(stderr, "[init] procs %d -> %d\n", before, after);
+
+    /* 卸载非根文件系统：必须在 kill 之后（进程还开着文件会 EBUSY）、
+     * sync 之前（数据要落到即将卸掉的设备上）。 */
+    const int unmounted = prim_umount_all();
+    if (unmounted < 0)
+        fprintf(stderr, "[init] warn: 读 mounts 失败（%d），跳过 umount\n", unmounted);
+    else
+        fprintf(stderr, "[init] unmounted %d filesystems\n", unmounted);
+
+    sync();
+
+    if (reboot(cmd) < 0) {
+        const int e = errno;
+        fprintf(stderr, "[init] reboot(0x%x) failed: %s\n", cmd, strerror(e));
+        (void)reboot(RB_POWER_OFF);   /* 兜底：重启失败就关机，别停在半死状态 */
+    }
+    _exit(1);
+}
+
+int init_main(void)
+{
+    boot_early();
+
+    int n = 0;
+    service_t *svcs = services_builtin(&n);
+
+    /* 配置目录：默认 CFG_DIR_DEFAULT，HINIT_DIR 可覆盖（QEMU/demo 用；
+     * 真机 PID 1 拿不到环境变量，所以默认值必须是生产值，不能反过来）。 */
+    const char *cdir = getenv("HINIT_DIR");
+    if (!cdir || !*cdir) cdir = CFG_DIR_DEFAULT;
+
+    /* HINIT_DEMO 只给 QEMU/测试用：既决定"跑 N 秒后关机"，也是唯一允许
+     * 使用内置服务表的入口。生产环境拿不到它。 */
+    const char *d = getenv("HINIT_DEMO");
+    const unsigned demo = d ? (unsigned)strtoul(d, NULL, 10) : 0;
+
+    static config_t cfg;
+    char cerr[256] = "";
+    int have_cfg = 0;
+
+    if (caps_is_dir(cdir)) {
+        if (cfg_load_dir(&cfg, cdir, cerr, sizeof cerr) < 0) {
+            /* 有配置却读不动：不静默回退内置表。半残比缺失危险。 */
+            fprintf(stderr, "[init] fatal: %s 解析失败: %s\n", cdir, cerr);
+            boot_late(RB_POWER_OFF);
+        }
+        /* 目录依赖里有对不上的条目：不是错误（包卸载后的残留），但要说一声。
+         * 一声都不说就会出现"我明明放了钩子，依赖却没生效"的猜谜。 */
+        if (cfg.nwarn > 0)
+            fprintf(stderr, "[init] warn: %d 条目录依赖找不到，已忽略\n", cfg.nwarn);
+        if (cfg.n > 0) {
+            svcs = cfg.svcs;
+            n    = cfg.n;
+            have_cfg = 1;
+            fprintf(stderr, "[init] loaded %d services from %s\n", n, cdir);
+        } else {
+            fprintf(stderr, "[init] warn: %s 存在但没有服务\n", cdir);
+        }
+    } else {
+        fprintf(stderr, "[init] warn: 没有 %s\n", cdir);
+    }
+
+    /* 零服务 = 没起来的系统。以前这里静默回退内置表，于是"真机上没装配置"
+     * 看起来和"跑起来了"一模一样 —— 那是这个项目最反对的那种状态。
+     * 现在只有 HINIT_DEMO 能走到内置表。 */
+    if (!have_cfg) {
+        if (!d) {
+            fprintf(stderr, "[init] fatal: 零服务，拒绝以半残状态运行\n");
+            fprintf(stderr, "[init]        测试入口：设 HINIT_DEMO=<秒> 使用内置服务表\n");
+            boot_late(RB_POWER_OFF);
+        }
+        fprintf(stderr, "[init] HINIT_DEMO 模式：使用内置服务表（%d 个）\n", n);
+    }
+
+    svcmgr_t m = { .svcs = svcs, .n = n, .demo_sec = demo,
+                   .cfg = have_cfg ? &cfg : NULL,
+                   .cfg_dir = cdir };
+    const svcmgr_exit_t r = svcmgr_run(&m);
+    fprintf(stderr, "[init] svcmgr exited (%d), shutting down\n", (int)r);
+
+    /* 默认关机：stop / demo 到期 / 出错全部落到 RB_POWER_OFF。
+     * "误重启"比"误关机"难收拾 —— 后者只是停了，前者会带着没修好的问题回来。 */
+    int how = RB_POWER_OFF;
+    if (r == SVCMGR_REBOOT)        how = RB_AUTOBOOT;
+    else if (r == SVCMGR_HALT)     how = RB_HALT_SYSTEM;
+    boot_late(how);
+    UNREACHABLE();                     /* boot_late 不返回 */
+}

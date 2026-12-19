@@ -1,0 +1,917 @@
+#include "svc/svcdef.h"
+#include "svc/svclex.h"
+#include "core/prim.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+void svc_prepare(service_t *s)
+{
+    s->cur      = S_DOWN;
+    s->desired  = D_UP;
+    s->fail     = F_NONE;
+    s->pid      = 0;
+    s->status   = 0;
+    s->restarts = 0;
+    s->next_ms  = 0;
+    s->probe_ms = 0;
+    s->done     = 0;
+    s->stop_deadline_ms = 0;
+    s->stop_cause       = SC_NONE;
+    s->settled          = 0;
+    /* 下面这几个以前漏了：运行时会被 pilot_start 覆盖，看着"能跑"，
+     * 但 prepare 的职责就是把对象置成已知状态，漏一个就是一个未定义行为的种子。 */
+    s->cg_path[0]       = '\0';
+    s->cg_ok            = 0;
+    s->cg_used          = 0;
+    s->cg_limits        = 0;
+    s->quota_warned     = 0;
+    s->cg_warned        = 0;
+    s->pgid             = 0;
+    s->start_deadline_ms = 0;
+    s->out_owner_pid    = 0;
+    s->out_r            = -1;
+    s->out_reg          = 0;
+    s->out_len          = 0;
+    /* 注意这里**不**设 start_timeout_ms 之类的配置默认值。
+     * svcmgr_run 在启动时会对每个服务调一次 svc_prepare —— 那是"重置运行时"，
+     * 如果它顺手把配置字段也重置，读进来的 start-timeout 就被默认值悄悄冲掉。 */
+}
+
+service_t *svc_find_by_name(service_t *svcs, int n, const char *name)
+{
+    if (!svcs || !name) return NULL;
+    for (int i = 0; i < n; i++)
+        if (svcs[i].name && strcmp(svcs[i].name, name) == 0) return &svcs[i];
+    return NULL;
+}
+
+service_t *svc_find(service_t *svcs, int n, pid_t pid)
+{
+    if (pid <= 0) return NULL;
+    for (int i = 0; i < n; i++)
+        if (svcs[i].pid == pid)
+            return &svcs[i];
+    return NULL;
+}
+
+/* 名字查找。返回第一个匹配；找不到 NULL。 */
+service_t *svc_find_name(service_t *svcs, int n, const char *name)
+{
+    if (!svcs || n <= 0 || !name) return NULL;
+    for (int i = 0; i < n; i++)
+        if (svcs[i].name && strcmp(svcs[i].name, name) == 0)
+            return &svcs[i];
+    return NULL;
+}
+
+/* 三色 DFS。灰=在栈上，碰到灰就是环。 */
+
+
+
+/* 带位置前缀的错误。fname 为 NULL 时退化成 "line N:"，
+ * 这样同一套解析器既能测（无文件）又能报"哪个文件的哪一行"。
+ * include 之后行号只在文件内有效，没有文件名就没法定位。 */
+static void perr(char *err, size_t errlen, const char *fname, int lineno,
+                 const char *fmt, ...)
+{
+    if (!err || errlen == 0) return;
+
+    int n = fname ? snprintf(err, errlen, "%s:%d: ", fname, lineno)
+                  : snprintf(err, errlen, "line %d: ", lineno);
+    if (n < 0 || (size_t)n >= errlen) return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err + n, errlen - (size_t)n, fmt, ap);
+    va_end(ap);
+}
+
+void svc_log(const service_t *s, const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+
+    fprintf(stderr, "[%s] %-8s desired=%s restarts=%u pid=%d  %s\n",
+            s->name, state_name(s->cur),
+            s->desired == D_UP ? "up" : "down",
+            s->restarts, (int)s->pid, buf);
+    fflush(stderr);
+}
+
+#include <stddef.h>
+
+static char *argv_tick[]   = { "/bin/sh", "-c", "echo tick; sleep 1; exit 0", NULL };
+static char *argv_fail[]   = { "/bin/sh", "-c", "exit 3", NULL };
+static char *argv_once[]   = { "/bin/sh", "-c", "echo once; exit 0", NULL };
+static char *argv_daemon[] = { "/bin/sh", "-c", "sleep 30 & exit 0", NULL };
+
+static service_t g_svcs[] = {
+    { .name = "tick", .type = ST_PROCESS, .argv = argv_tick,
+      .restart = RS_ALWAYS,  .restart_delay_ms = 500, .restart_max = 0 },
+
+    { .name = "fail", .type = ST_PROCESS, .argv = argv_fail,
+      .restart = RS_ON_FAIL, .restart_delay_ms = 300, .restart_max = 3 },
+
+    { .name = "once", .type = ST_PROCESS, .argv = argv_once,
+      .restart = RS_ON_FAIL, .restart_delay_ms = 0,   .restart_max = 0 },
+
+    /* 父进程立刻退出，fork 出的 sleep 变孤儿 —— 只有 PID 1 宿主能兜住 */
+    { .name = "daemon", .type = ST_PROCESS, .argv = argv_daemon,
+      .restart = RS_ON_FAIL, .restart_delay_ms = 0,   .restart_max = 0 },
+};
+
+service_t *services_builtin(int *out_n)
+{
+    *out_n = (int)(sizeof g_svcs / sizeof g_svcs[0]);
+    return g_svcs;
+}
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *const env_defaults[] = {
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/",
+    "TERM=linux",
+};
+
+static int env_key_is(const char *kv, const char *key, size_t keylen)
+{
+    return strncmp(kv, key, keylen) == 0 && kv[keylen] == '=';
+}
+
+/* 组装 envp：配置项优先，默认项填缝。配置能覆盖默认，反过来不行 ——
+ * 不然"我写了 PATH"和"它没生效"之间没有可观察的区别。 */
+void cfg_build_envp(config_t *cfg, int idx)
+{
+    char **e = cfg->envp[idx];
+    int k = 0;
+
+    int nenv = 0;
+    while (nenv < CFG_MAX_ENV && cfg->envstr[idx][nenv][0] != '\0') nenv++;
+
+    for (size_t d = 0; d < sizeof env_defaults / sizeof env_defaults[0]; d++) {
+        const char *def = env_defaults[d];
+        const char *eq = strchr(def, '=');
+        const size_t keylen = (size_t)(eq - def);
+
+        int overridden = 0;
+        for (int i = 0; i < nenv; i++)
+            if (env_key_is(cfg->envstr[idx][i], def, keylen)) { overridden = 1; break; }
+        if (!overridden) e[k++] = (char *)def;
+    }
+    for (int i = 0; i < nenv; i++)
+        e[k++] = cfg->envstr[idx][i];
+    e[k] = NULL;
+
+    /* 组好之后必须回填：service_t::envp 是指向 config_t 自己缓冲的视图，
+     * 漏了这一行，prim_spawn 拿到的就是 NULL —— env 配置静默失效。 */
+    cfg->svcs[idx].envp = e;
+}
+
+
+/*
+ * 四个依赖键共用一套分词。before 存 befstr（反向边，稍后 link_before 落地），
+ * 其余直接进 dep 列表。空值算错 —— "depends-on =" 写成空，本意是"没有依赖"，
+ * 那就别写这一行；把空当真会让人以为写了就算数。
+ */
+static int parse_deps(config_t *cfg, int idx, service_t *s, const char *key,
+                      const char *v, const char *fname, int lineno,
+                      char *err, size_t errlen)
+{
+    const int is_before = (strcmp(key, "before") == 0);
+    const dep_kind_t kind =
+        !strcmp(key, "depends-on")  ? DT_REQUIRES :
+        !strcmp(key, "depends-ms")  ? DT_MILESTONE :
+        !strcmp(key, "waits-for")   ? DT_WAITS : DT_AFTER;
+
+    int added = 0;
+    const char *q = v;
+    while (*q) {
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q) break;
+        const char *tok = q;
+        while (*q && *q != ' ' && *q != '\t') q++;
+        const size_t tl = (size_t)(q - tok);
+
+        if (tl >= CFG_MAX_NAME) {
+            perr(err, errlen, fname, lineno, "%s 的名字超过 %d 字节",
+                     key, CFG_MAX_NAME - 1);
+            return -EINVAL;
+        }
+
+        if (is_before) {
+            if (s->nbef >= CFG_MAX_DEPS) {
+                perr(err, errlen, fname, lineno, "before 超过 %d 个", CFG_MAX_DEPS);
+                return -EINVAL;
+            }
+            char *dst = cfg->befstr[idx][s->nbef];
+            memcpy(dst, tok, tl);
+            dst[tl] = '\0';
+            s->bef_names[s->nbef++] = dst;
+        } else {
+            if (s->ndeps >= CFG_MAX_DEPS) {
+                perr(err, errlen, fname, lineno, "%s 超过 %d 个", key, CFG_MAX_DEPS);
+                return -EINVAL;
+            }
+            char *dst = cfg->depstr[idx][s->ndeps];
+            memcpy(dst, tok, tl);
+            dst[tl] = '\0';
+            s->dep_names[s->ndeps] = dst;
+            s->dep_kind [s->ndeps] = kind;
+            s->dep_idx  [s->ndeps] = -1;
+            s->ndeps++;
+        }
+        added++;
+    }
+    if (added == 0) {
+        perr(err, errlen, fname, lineno, "%s 为空", key);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* 解析状态跨 include 共享：一个被 include 的文件可以补 type、补 command。
+ * 做完再判断"该有的有没有"，而不是每个文件各自判一次。 */
+typedef struct {
+    int have_type, have_cmd, nenv, have_stop_cmd;
+    int have_dd[3];
+} parse_ctx_t;
+
+#define CFG_INCLUDE_MAX 4
+
+static int parse_lines(config_t *cfg, int idx, const char *name, const char *body,
+                       const char *fname, const char *dir, int depth,
+                       parse_ctx_t *ctx, char *err, size_t errlen);
+
+static int parse_body(config_t *cfg, int idx, const char *name, const char *body,
+                      const char *fname, const char *dir, int depth,
+                      parse_ctx_t *ctx, char *err, size_t errlen);
+
+static int parse_body(config_t *cfg, int idx, const char *name, const char *body,
+                      const char *fname, const char *dir, int depth,
+                      parse_ctx_t *ctx, char *err, size_t errlen)
+{
+    if (idx < 0 || idx >= CFG_MAX_SERVICES) {
+        snprintf(err, errlen, "槽位越界 %d", idx);
+        return -EINVAL;
+    }
+    if (strlen(name) >= CFG_MAX_NAME) {
+        snprintf(err, errlen, "服务名超过 %d 字节: %s", CFG_MAX_NAME - 1, name);
+        return -EINVAL;
+    }
+    /* 名字会拼进 /run/hinit/<name>.log 和 cgroup 目录名。
+     * 一个 '/' 就是路径穿越，一个空格就要在 shell 里加引号 —— 白名单比黑名单短。 */
+    if (name[0] == '.' || name[0] == '\0') {
+        snprintf(err, errlen, "服务名不能为空或以 '.' 开头: %s", name);
+        return -EINVAL;
+    }
+    for (const char *q = name; *q; q++) {
+        const int ok = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+                       (*q >= '0' && *q <= '9') || *q == '_' || *q == '-' || *q == '.';
+        if (!ok) {
+            snprintf(err, errlen, "服务名只允许 [A-Za-z0-9_.-]: %s", name);
+            return -EINVAL;
+        }
+    }
+
+    service_t *s = &cfg->svcs[idx];
+    /* 默认值只有一个来源：svc_prepare。这里原来自己 memset + 手填，
+     * 于是"默认 start-timeout 60s"写在 prepare 里、对配置文件却无效 ——
+     * 两个初始化路径各写一套，迟早对不上。 */
+    svc_prepare(s);
+    memcpy(cfg->names[idx], name, strlen(name) + 1);
+    s->name    = cfg->names[idx];
+    s->working_dir = NULL;      /* 填了才有；指向 cfg->workdir[idx] */
+    /* 配置字段的默认值归这里。oneshot 卡住会把依赖它的服务永远拖在 DOWN，
+     * 所以默认给 60 秒；显式写 0 才是不限。 */
+    s->restart          = RS_NEVER;
+    s->start_timeout_ms = 60000;
+    s->out_mode         = OUT_JOURNAL;
+    s->working_dir      = NULL;
+    s->term_sig         = SIGTERM;
+    /* 依赖计数归这里清：svc_prepare 只重置运行时，不动配置字段，
+     * 所以同一个 config_t 反复 cfg_load_dir 时 ndeps/nbef 会往上累加。
+     * 真跑不到（每次进程只 load 一次），但 reload 和测试都在反复 load。 */
+    s->stop_argv        = NULL;
+    s->triggered        = 0;
+    s->ndeps            = 0;
+    s->nbef             = 0;
+    /* from_dir 跟着 ndeps 走：不清的话 reload 之后旧的"来自目录"标记
+     * 会落到新列表的同一下标上，于是手写的依赖被当成目录条目放行。 */
+    memset(s->dep_from_dir, 0, sizeof s->dep_from_dir);
+    cfg->ndepdir[idx] = 0;
+    cfg->workdir[idx][0] = '\0';
+    memset(cfg->depdir[idx], 0, sizeof cfg->depdir[idx]);
+
+    return parse_lines(cfg, idx, name, body, fname, dir, depth, ctx, err, errlen);
+}
+
+static int parse_lines(config_t *cfg, int idx, const char *name, const char *body,
+                       const char *fname, const char *dir, int depth,
+                       parse_ctx_t *ctx, char *err, size_t errlen)
+{
+    (void)idx;
+    service_t *s = &cfg->svcs[idx];
+    int lineno = 0;
+    const char *p = body;
+
+    while (*p) {
+        char line[CFG_MAX_LINE];
+        size_t len = 0;
+        const char *eol = NULL;
+
+        /* 物理行拼成逻辑行：行尾 '\' 吞掉换行，和下一行接上。
+         * 这是"读文件"的行为，不是词法 —— 不看引号（dinit 也不看）。
+         * lineno 取最后一条物理行的行号：报错指到这一行的结尾，不指开头。 */
+        for (;;) {
+            const char *raw_end = strchr(p, '\n');
+            size_t n = raw_end ? (size_t)(raw_end - p) : strlen(p);
+            lineno++;
+
+            int cont = 0;
+            if (n >= 1 && p[n - 1] == '\\') { n--; cont = 1; }
+            else if (n >= 2 && p[n - 1] == '\r' && p[n - 2] == '\\') { n -= 2; cont = 1; }
+
+            if (len + n + 1 > sizeof line) {
+                perr(err, errlen, fname, lineno, "行超过 %d 字节", CFG_MAX_LINE - 1);
+                return -EINVAL;
+            }
+            memcpy(line + len, p, n);
+            len += n;
+
+            if (!cont || !raw_end) { eol = raw_end; break; }
+            p = raw_end + 1;
+        }
+        line[len] = '\0';
+        if (len && line[len - 1] == '\r')
+            line[--len] = '\0';          /* CRLF：只在这里认一次 */
+
+        lex_strip_comment(line);
+
+        char *k = lex_lead(line);
+        if (*k == '\0' || *k == '#') {
+            if (!eol) break;
+            p = eol + 1;
+            continue;
+        }
+
+        /* 分隔符认 '=' 和 ':' —— dinit 两种都收，Chimera 自己的服务文件
+         * 写的是 "waits-for.d: /etc/dinit.d/boot.d"。要复用那边的配置就得跟着认。
+         * 取第一个出现的那个：值里的 ':' 和 '='（端口、URL、env 的 KEY=VALUE）不受影响。 */
+        if (*k == '@') {
+            /* @include 把一个文件并进来；@include-opt 在文件不存在时跳过。
+             * 路径相对当前文件所在目录，绝对路径直接用。
+             * 和 dinit 同一套语法（load-service.h 里 @include / @include-opt）。
+             * 不做的：@include 里的 $VAR、@meta —— 都没有变量这一层。 */
+            int opt = 0;
+            char *cmd = k + 1;
+            if (!strncmp(cmd, "include-opt", 11)) { opt = 1; cmd += 11; }
+            else if (!strncmp(cmd, "include", 7))  { cmd += 7; }
+            else {
+                perr(err, errlen, fname, lineno, "未知的 @ 命令 '%s'", k);
+                return -EINVAL;
+            }
+
+            char *path = lex_lead(cmd);
+            lex_rtrim(path);
+            if (*path == '\0') {
+                perr(err, errlen, fname, lineno, "@include 缺路径");
+                return -EINVAL;
+            }
+            if (!dir) {
+                perr(err, errlen, fname, lineno, "@include 只能用在文件配置里");
+                return -EINVAL;
+            }
+            if (depth >= CFG_INCLUDE_MAX) {
+                perr(err, errlen, fname, lineno,
+                     "include 超过 %d 层（写成了环？）", CFG_INCLUDE_MAX);
+                return -EINVAL;
+            }
+
+            char inc[512];
+            if (path[0] == '/') snprintf(inc, sizeof inc, "%s", path);
+            else                snprintf(inc, sizeof inc, "%s/%s", dir, path);
+
+            /* 8000 字节 × 4 层的栈，换来的是一份配置可以被拆成几段复用。
+             * 不用静态缓冲：父文件的 body 正指着它，递归一写就把自己脚下的梯子锯了。 */
+            char ibuf[CFG_MAX_FILE];
+            int ir = prim_read_file(inc, ibuf, sizeof ibuf);
+            if (ir < 0) {
+                /* 注意：不能裸 continue —— 本循环靠尾部 p = eol + 1 推进，
+                 * 跳过它就原地打转。 */
+                if (opt && ir == -ENOENT) {
+                    if (!eol) break;
+                    p = eol + 1;
+                    continue;
+                }
+                perr(err, errlen, fname, lineno, "include %s 失败: %s",
+                     inc, strerror(-ir));
+                return ir;
+            }
+
+            /* 子文件的行号是它自己的行号，所以错误前缀必须带文件名 ——
+             * 否则 "line 3" 指向哪一份文件只有天知道。 */
+            const char *base = strrchr(inc, '/');
+            base = base ? base + 1 : inc;
+
+            char subdir[512];
+            snprintf(subdir, sizeof subdir, "%s", inc);
+            char *sl = strrchr(subdir, '/');
+            if (sl) *sl = '\0';
+            else    snprintf(subdir, sizeof subdir, ".");
+
+            /* 走 parse_lines 而不是 parse_body：include 是文本合并，
+             * 再走一遍 parse_body 会把父文件已经解析出来的字段全部重置。 */
+            int r2 = parse_lines(cfg, idx, name, ibuf, base, subdir, depth + 1,
+                                 ctx, err, errlen);
+            if (r2 < 0) return r2;
+            if (!eol) break;
+            p = eol + 1;
+            continue;
+        }
+
+        char *eq = k + strcspn(k, "=:");
+        if (*eq == '\0') {
+            perr(err, errlen, fname, lineno, "缺 '=' 或 ':'");
+            return -EINVAL;
+        }
+        *eq = '\0';
+        lex_rtrim(k);
+        /* "key += value" 里的加号只是被接受，不改变行为：我们的 '=' 本来就是
+         * 追加（同名多行叠加成一条列表），没有 dinit 那种"覆盖"语义。
+         * 写 += 的人要的是追加，给他追加。 */
+        {
+            const size_t kl = strlen(k);
+            if (kl && k[kl - 1] == '+') { k[kl - 1] = '\0'; lex_rtrim(k); }
+        }
+        char *v = lex_lead(eq + 1);
+        lex_rtrim(v);
+
+        if (!strcmp(k, "type")) {
+            if (!strcmp(v, "process"))       s->type = ST_PROCESS;
+            else if (!strcmp(v, "oneshot"))  s->type = ST_ONESHOT;
+            else if (!strcmp(v, "internal")) s->type = ST_INTERNAL;
+            else if (!strcmp(v, "bgprocess")) s->type = ST_BGPROCESS;
+            else if (!strcmp(v, "scripted"))  s->type = ST_SCRIPTED;
+            else if (!strcmp(v, "triggered")) s->type = ST_TRIGGERED;
+            else {
+                perr(err, errlen, fname, lineno, "type 只接受 process|oneshot|internal|bgprocess|scripted|triggered，得到 '%s'",
+                         v);
+                return -EINVAL;
+            }
+            ctx->have_type = 1;
+
+        } else if (!strcmp(k, "command")) {
+            int r = lex_split(v, cfg->args[idx], cfg->argv[idx], "command",
+                               err, errlen, lineno);
+            if (r < 0) return r;
+            s->argv  = cfg->argv[idx];
+            ctx->have_cmd = 1;
+
+        } else if (!strcmp(k, "working-dir")) {
+            /* 存进 cfg->workdir[idx]，让 s->working_dir 指向本表缓冲 ——
+             * 指向 v 的话，下一行解析就把它改掉了。 */
+            if (strlen(v) >= CFG_MAX_ARG_LEN) {
+                perr(err, errlen, fname, lineno, "working-dir 太长");
+                return -EINVAL;
+            }
+            memcpy(cfg->workdir[idx], v, strlen(v) + 1);
+            s->working_dir = cfg->workdir[idx];
+
+        } else if (!strcmp(k, "term-signal")) {
+            /* 名字而不是编号：SIGTERM 和 15 都能写，但 SIGRTMIN+3 这类
+             * 编号在不同内核/线程模型下不一致，名字才是稳的。 */
+            static const struct { const char *n; int v; } tab[] = {
+                { "SIGTERM", SIGTERM }, { "SIGINT",  SIGINT  },
+                { "SIGQUIT", SIGQUIT }, { "SIGHUP",  SIGHUP  },
+                { "SIGUSR1", SIGUSR1 }, { "SIGUSR2", SIGUSR2 },
+                { "SIGKILL", SIGKILL },
+            };
+            const char *z = v;
+            if (z[0] == 'S' && z[1] == 'I' && z[2] == 'G') { /* 允许带前缀 */ }
+            int got = 0;
+            for (size_t t = 0; t < sizeof tab / sizeof tab[0]; t++)
+                if (!strcmp(v, tab[t].n)) { s->term_sig = tab[t].v; got = 1; break; }
+            if (!got) {
+                perr(err, errlen, fname, lineno, "term-signal 不认识 '%s'", v);
+                return -EINVAL;
+            }
+
+        } else if (!strcmp(k, "env-file")) {
+            /* 一行一个 KEY=VALUE；# 开头整行注释；空行跳过。
+             * 不做 $VAR 展开、不做引号 —— 环境文件不是脚本。
+             * 路径相对 conf 所在目录，和 @include 一致。 */
+            char path[CFG_MAX_ARG_LEN * 2];
+            if (v[0] == '/')
+                snprintf(path, sizeof path, "%s", v);
+            else if (dir)
+                snprintf(path, sizeof path, "%s/%s", dir, v);
+            else {
+                perr(err, errlen, fname, lineno, "env-file 需要绝对路径或目录上下文");
+                return -EINVAL;
+            }
+
+            char buf[CFG_MAX_FILE];
+            int nr = prim_read_file(path, buf, sizeof buf - 1);
+            if (nr < 0) {
+                perr(err, errlen, fname, lineno, "env-file 读不到 %s: %s",
+                     path, strerror(-nr));
+                return -EINVAL;
+            }
+            buf[nr] = '\0';
+
+            char *eln = buf;
+            while (eln && *eln) {
+                char *enl = strchr(eln, '\n');
+                if (enl) *enl = '\0';
+
+                char *t = eln;
+                while (*t == ' ' || *t == '\t') t++;
+                if (*t && *t != '#') {
+                    char *eqp = strchr(t, '=');
+                    if (!eqp || eqp == t) {
+                        perr(err, errlen, fname, lineno, "env-file 里不是 KEY=VALUE：'%s'", t);
+                        return -EINVAL;
+                    }
+                    /* 尾随空白去掉，值里的空格保留 */
+                    char *end = enl ? enl : t + strlen(t);
+                    while (end > eqp + 1 && (end[-1] == ' ' || end[-1] == '\t')) end--;
+
+                    if (ctx->nenv >= CFG_MAX_ENV) {
+                        perr(err, errlen, fname, lineno,
+                             "环境变量超过 %d 条（env + env-file 合计）", CFG_MAX_ENV);
+                        return -EINVAL;
+                    }
+                    size_t kl = (size_t)(eqp - t);
+                    if (kl >= CFG_MAX_ARG_LEN) {
+                        perr(err, errlen, fname, lineno, "env-file 的键太长");
+                        return -EINVAL;
+                    }
+                    size_t vl = (size_t)(end - eqp - 1);
+                    if (kl + 1 + vl >= CFG_MAX_ARG_LEN) {
+                        perr(err, errlen, fname, lineno, "env-file 的值太长");
+                        return -EINVAL;
+                    }
+                    memcpy(cfg->envstr[idx][ctx->nenv], t, kl);
+                    cfg->envstr[idx][ctx->nenv][kl] = '=';
+                    memcpy(cfg->envstr[idx][ctx->nenv] + kl + 1, eqp + 1, vl);
+                    cfg->envstr[idx][ctx->nenv][kl + 1 + vl] = '\0';
+                    ctx->nenv++;
+                }
+
+                eln = enl ? enl + 1 : NULL;
+            }
+
+        } else if (!strcmp(k, "pids-limit")) {
+            /* 限额只在 cgroup 存在时有效。没有笼子就限不住"这个服务的全部后代"，
+             * 那就不该假装限住了 —— 启动时 warn 一次，status 里不带这一位。 */
+            char *end = NULL;
+            errno = 0;
+            unsigned long v2 = strtoul(v, &end, 10);
+            if (errno || !end || *end || v2 == 0) {
+                perr(err, errlen, fname, lineno, "pids-limit 要正整数，得到 '%s'", v);
+                return -EINVAL;
+            }
+            s->pids_limit = v2;
+
+        } else if (!strcmp(k, "cpus")) {
+            char *end = NULL;
+            errno = 0;
+            double c2 = strtod(v, &end);
+            if (errno || !end || *end || c2 <= 0) {
+                perr(err, errlen, fname, lineno, "cpus 要正数（0.5 = 半核），得到 '%s'", v);
+                return -EINVAL;
+            }
+            s->cpus = c2;
+
+        } else if (!strcmp(k, "stop-command")) {
+            /* 只有 scripted 用得上。别的类型写了就是误解了它的语义 ——
+             * dinit 对这种只 lint 警告，我们报错：一个永远不会执行的配置行
+             * 比一个不存在的配置行更值得说清楚。 */
+            if (s->type != ST_SCRIPTED) {
+                perr(err, errlen, fname, lineno,
+                     "stop-command 只对 scripted 有效（当前 type 不是 scripted）");
+                return -EINVAL;
+            }
+            if (lex_split(v, cfg->stop_args[idx], cfg->stop_argv[idx], "stop-command",
+                          err, errlen, lineno) < 0)
+                return -EINVAL;
+            s->stop_argv = cfg->stop_argv[idx];
+            ctx->have_stop_cmd = 1;
+
+        } else if (!strcmp(k, "restart")) {
+            if (!strcmp(v, "never"))        s->restart = RS_NEVER;
+            else if (!strcmp(v, "on-fail")) s->restart = RS_ON_FAIL;
+            else if (!strcmp(v, "always"))  s->restart = RS_ALWAYS;
+            else {
+                perr(err, errlen, fname, lineno, "restart 只接受 never|on-fail|always，得到 '%s'",
+                         v);
+                return -EINVAL;
+            }
+
+        } else if (!strcmp(k, "restart-delay")) {
+            unsigned long long n;
+            if (lex_u64(v, &n) < 0) {
+                perr(err, errlen, fname, lineno, "restart-delay 不是非负整数 '%s'", v);
+                return -EINVAL;
+            }
+            s->restart_delay_ms = n;
+
+        } else if (!strcmp(k, "restart-max")) {
+            unsigned long long n;
+            if (lex_u64(v, &n) < 0 || n > 0xffffffffULL) {
+                perr(err, errlen, fname, lineno, "restart-max 超范围 '%s'", v);
+                return -EINVAL;
+            }
+            s->restart_max = (unsigned)n;
+
+        } else if (!strcmp(k, "stop-timeout")) {
+            unsigned long long n;
+            if (lex_u64(v, &n) < 0 || n > 3600000ULL) {
+                perr(err, errlen, fname, lineno, "stop-timeout 超范围 '%s'（0–3600000 毫秒）",
+                         v);
+                return -EINVAL;
+            }
+            s->stop_timeout_ms = n;
+
+        } else if (!strcmp(k, "start-timeout")) {
+            unsigned long long n;
+            if (lex_u64(v, &n) < 0 || n > 3600000ULL) {
+                perr(err, errlen, fname, lineno, "start-timeout 超范围 '%s'（0–3600000 毫秒）",
+                         v);
+                return -EINVAL;
+            }
+            s->start_timeout_ms = n;
+
+        } else if (!strcmp(k, "stdout")) {
+            if (!strcmp(v, "journal"))      s->out_mode = OUT_JOURNAL;
+            else if (!strcmp(v, "inherit")) s->out_mode = OUT_INHERIT;
+            else if (!strcmp(v, "discard")) s->out_mode = OUT_DISCARD;
+            else {
+                perr(err, errlen, fname, lineno, "stdout 只接受 journal|inherit|discard，得到 '%s'",
+                         v);
+                return -EINVAL;
+            }
+
+        } else if (!strcmp(k, "depends-on.d") || !strcmp(k, "waits-for.d") ||
+                   !strcmp(k, "depends-ms.d")) {
+            /* 目录依赖（对齐 dinit）：值是目录，里面每个文件名算一条依赖。
+             * 用途是包管理钩子 —— 装包时丢一个空文件进去，不必改主配置；
+             * 对应的服务不用了就把文件删掉，配置本身一直不用动。 */
+            /* 槽号就是"哪种依赖"，直接由键名决定，不靠顺序猜 */
+            const int slot = !strcmp(k, "depends-on.d") ? 0 :
+                             !strcmp(k, "waits-for.d")  ? 1 : 2;
+            if (v[0] == '\0') {
+                perr(err, errlen, fname, lineno, "%s 为空", k);
+                return -EINVAL;
+            }
+            if (strlen(v) >= CFG_MAX_NAME) {
+                perr(err, errlen, fname, lineno, "%s 路径超过 %d 字节",
+                         k, CFG_MAX_NAME - 1);
+                return -EINVAL;
+            }
+            if (ctx->have_dd[slot]) {
+                perr(err, errlen, fname, lineno, "重复的 %s", k);
+                return -EINVAL;
+            }
+            ctx->have_dd[slot] = 1;
+            memcpy(cfg->depdir[idx][slot], v, strlen(v) + 1);
+            if (cfg->ndepdir[idx] < slot + 1)
+                cfg->ndepdir[idx] = slot + 1;
+
+        } else if (!strcmp(k, "env")) {
+            /* 和 command 共用一套分词，于是 env = MSG="hello world" 能写：
+             * 环境变量的值里带空格是常态（JAVA_OPTS 之类），
+             * 不让人写就得逼着绕脚本。
+             * 仍然不解析 $VAR：展开的语义（何时展开、用谁的环境）是另一套东西。 */
+            char  st[CFG_MAX_ENV][CFG_MAX_ARG_LEN];
+            char *tv[CFG_MAX_ENV + 1];
+
+            if (lex_split(v, st, tv, "env", err, errlen, lineno) < 0)
+                return -EINVAL;
+
+            for (int i = 0; tv[i]; i++) {
+                const char *tok = tv[i];
+                const char *eqp = strchr(tok, '=');
+                if (!eqp || eqp == tok) {
+                    perr(err, errlen, fname, lineno, "env 项必须是 KEY=VALUE，得到 '%s'", tok);
+                    return -EINVAL;
+                }
+                /* 首字符不能是数字：POSIX 里 shell 无法把 1BAD 当名字处理，
+                 * 放过去的话服务会拿到一个自己读不到的环境变量。 */
+                if (!((tok[0] >= 'A' && tok[0] <= 'Z') ||
+                      (tok[0] >= 'a' && tok[0] <= 'z') || tok[0] == '_')) {
+                    perr(err, errlen, fname, lineno, "env 名不能以 '%c' 开头：'%.*s'",
+                             tok[0], (int)(eqp - tok), tok);
+                    return -EINVAL;
+                }
+                for (const char *z = tok; z < eqp; z++)
+                    if (!((*z >= 'A' && *z <= 'Z') || (*z >= 'a' && *z <= 'z') ||
+                          (*z >= '0' && *z <= '9') || *z == '_')) {
+                        perr(err, errlen, fname, lineno, "env 名只允许 [A-Za-z0-9_]：'%.*s'",
+                                 (int)(eqp - tok), tok);
+                        return -EINVAL;
+                    }
+                if (ctx->nenv >= CFG_MAX_ENV) {
+                    perr(err, errlen, fname, lineno, "env 超过 %d 项", CFG_MAX_ENV);
+                    return -EINVAL;
+                }
+                const size_t tl = strlen(tok);
+                memcpy(cfg->envstr[idx][ctx->nenv], tok, tl);
+                cfg->envstr[idx][ctx->nenv][tl] = '\0';
+                ctx->nenv++;
+            }
+
+        } else if (!strcmp(k, "after") || !strcmp(k, "before") ||
+                   !strcmp(k, "depends-on") || !strcmp(k, "waits-for") ||
+                   !strcmp(k, "depends-ms")) {
+            if (parse_deps(cfg, idx, s, k, v, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+
+        } else {
+            /* 显式拒绝，不静默忽略 —— 见 config.h 顶部注释 */
+            perr(err, errlen, fname, lineno, "未知键 '%s'", k);
+            return -EINVAL;
+        }
+
+        if (!eol) break;
+        p = eol + 1;
+    }
+
+    (void)ctx->nenv;
+    cfg_build_envp(cfg, idx);
+
+    /* 完整性只在顶层判。@include 进来的是片段 —— 一个只写
+     * "stdout = inherit" 的公共文件是合法的、也是有用的写法，
+     * 它凭什么非得自己带 type 和 command。 */
+    if (depth > 0) return 0;
+    if (!ctx->have_type) { snprintf(err, errlen, "缺 type"); return -EINVAL; }
+    /* internal 没有进程，自然没有 command。别的类型缺了就是死配置：
+     * 一个永远起不来的服务比一个不存在的服务更难查。 */
+    if (!ctx->have_cmd && s->type != ST_INTERNAL && s->type != ST_TRIGGERED) {
+        snprintf(err, errlen, "缺 command");
+        return -EINVAL;
+    }
+    /* triggered 没有进程可跑：dinit 的 triggered_service 的 bring_up()
+     * 只做一件事 —— 被 trigger 过就把自己标成就绪。 */
+    if (ctx->have_cmd && s->type == ST_TRIGGERED) {
+        snprintf(err, errlen, "triggered 服务不执行命令，去掉 command");
+        return -EINVAL;
+    }
+    (void)ctx->have_stop_cmd;
+    /* 反过来：internal 写了 command 是误解了它的语义，要说出来 */
+    if (ctx->have_cmd && s->type == ST_INTERNAL) {
+        snprintf(err, errlen, "internal 服务不执行命令，去掉 command");
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* 内联解析：没有文件名、没有目录，@include 会被拒绝。
+ * 存在的意义是让 test_config 能直接喂字符串，不必造目录。 */
+int cfg_parse(config_t *cfg, int idx, const char *name, const char *body,
+              char *err, size_t errlen)
+{
+    parse_ctx_t ctx = { 0 };
+    return parse_body(cfg, idx, name, body, NULL, NULL, 0, &ctx, err, errlen);
+}
+
+/* 目录依赖：每个文件名算一条依赖，文件内容不看（空文件、符号链接都行）。
+ *
+ * 和 conf 里手写的依赖合进同一个列表，靠 dep_from_dir 记住来源 ——
+ * 出错时处理不一样：目录里的条目消失是常态（包卸载），手写的名字消失是笔误。
+ * 目录打不开直接跳过：没装包就没有这个目录，这不是错误。
+ */
+static void load_dep_dirs(config_t *cfg, int idx, const char *dir)
+{
+    service_t *s = &cfg->svcs[idx];
+
+    for (int slot = 0; slot < cfg->ndepdir[idx]; slot++) {
+        if (cfg->depdir[idx][slot][0] == '\0') continue;
+        static const dep_kind_t slot_kind[3] = { DT_REQUIRES, DT_WAITS, DT_MILESTONE };
+        const dep_kind_t kind = slot_kind[slot];
+
+        char path[512];
+        const char *p = cfg->depdir[idx][slot];
+        if (p[0] == '/') snprintf(path, sizeof path, "%s", p);
+        else             snprintf(path, sizeof path, "%s/%s", dir, p);
+
+        DIR *d = opendir(path);
+        if (!d) continue;
+
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            const char *nm = de->d_name;
+            if (nm[0] == '.') continue;              /* . / .. / 隐藏文件 */
+            if (strlen(nm) >= CFG_MAX_NAME) continue;
+
+            int ok = 1;
+            for (const char *q = nm; *q; q++) {
+                const char c = *q;
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+                    { ok = 0; break; }
+            }
+            if (!ok) continue;                       /* 包里留下的垃圾文件名 */
+            if (s->ndeps >= CFG_MAX_DEPS) break;     /* 满 8 条，多的不看 */
+
+            int dup = 0;
+            for (int i = 0; i < s->ndeps; i++)
+                if (!strcmp(s->dep_names[i], nm)) { dup = 1; break; }
+            if (dup) continue;
+
+            snprintf(cfg->depstr[idx][s->ndeps], CFG_MAX_NAME, "%s", nm);
+            s->dep_names[s->ndeps]    = cfg->depstr[idx][s->ndeps];
+            s->dep_kind[s->ndeps]     = kind;
+            s->dep_from_dir[s->ndeps] = 1;
+            s->ndeps++;
+        }
+        closedir(d);
+    }
+}
+
+int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
+{
+    cfg->n     = 0;
+    cfg->nwarn = 0;
+
+    DIR *d = opendir(dir);
+    if (!d) {
+        if (errno == ENOENT)
+            return 0;                    /* 没有配置目录 = 没有服务，交给调用方回退 */
+        snprintf(err, errlen, "打开 %s 失败: %s", dir, strerror(errno));
+        return -errno;
+    }
+
+    /* 单线程 PID 1，不重入；8KB 放静态区，不压栈 */
+    static char body[CFG_MAX_FILE];
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l <= 5 || strcmp(de->d_name + l - 5, ".conf"))
+            continue;
+
+        if (cfg->n >= CFG_MAX_SERVICES) {
+            snprintf(err, errlen, "服务数超过 %d", CFG_MAX_SERVICES);
+            closedir(d);
+            return -EINVAL;
+        }
+
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+
+        int r = prim_read_file(path, body, sizeof body);
+        if (r < 0) {
+            snprintf(err, errlen, "读 %s 失败: %s", de->d_name, strerror(-r));
+            closedir(d);
+            return r;
+        }
+
+        size_t nl = l - 5;
+        if (nl >= CFG_MAX_NAME) {
+            snprintf(err, errlen, "文件名超过 %d 字节: %s", CFG_MAX_NAME - 1, de->d_name);
+            closedir(d);
+            return -EINVAL;
+        }
+        char nm[CFG_MAX_NAME];
+        memcpy(nm, de->d_name, nl);
+        nm[nl] = '\0';
+
+        /* 走 parse_body 而不是 cfg_parse：这里要的是"文件名 + 目录"，
+         * 有了它 @include 才解析得动，错误才说得清是哪个文件的第几行。 */
+        parse_ctx_t ctx = { 0 };
+        char e2[256];
+        if (parse_body(cfg, cfg->n, nm, body, de->d_name, dir, 0, &ctx,
+                       e2, sizeof e2) < 0) {
+            snprintf(err, errlen, "%s", e2);
+            closedir(d);
+            return -EINVAL;
+        }
+        load_dep_dirs(cfg, cfg->n, dir);
+        cfg->n++;
+    }
+
+    closedir(d);
+
+    if (cfg->n > 0) {
+        char re[256];
+        if (cfg_resolve(cfg, re, sizeof re) < 0) {
+            snprintf(err, errlen, "%s", re);
+            return -EINVAL;
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,270 @@
+#include "svc/control.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+int control_listen(const char *path)
+{
+    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+        return -ENAMETOOLONG;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    memcpy(a.sun_path, path, strlen(path) + 1);
+
+    (void)unlink(path);              /* 上次崩溃留下的 socket 文件 */
+
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    /* 权限必须在 listen 之前设：listen 之前没有任何人能连上，所以这里
+     * 不存在窗口期。bind 之后 socket 文件已按 umask 落地，默认 022 给出
+     * 0755 —— 任何本地用户都能 connect 并发 poweroff。这是 dinit 的写法
+     * (dinit.cc:1057)，不是我自己想的：带上权限的创建没有原子接口。 */
+    if (chmod(path, S_IRUSR | S_IWUSR) < 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    if (listen(fd, 4) < 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    return fd;
+}
+
+/* 从 `..."key":"value"...` 里取值。没有 JSON 转义处理 ——
+ * 服务名和 action 都限制成 [a-zA-Z0-9._-]，配置解析和本层白名单各自保证。 */
+static int parse_field(const char *req, const char *key, char *dst, size_t cap)
+{
+    const char *p = strstr(req, key);
+    if (!p) return -EINVAL;
+
+    p = strchr(p, ':');
+    if (!p) return -EINVAL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+    if (*p != '"') return -EINVAL;
+    p++;
+
+    const char *q = strchr(p, '"');
+    if (!q) return -EINVAL;
+
+    size_t len = (size_t)(q - p);
+    if (len == 0 || len >= cap) return -EINVAL;
+    memcpy(dst, p, len);
+    dst[len] = '\0';
+    return 0;
+}
+
+static int parse_name(const char *req, char *dst, size_t cap)
+{
+    return parse_field(req, "\"name\"", dst, cap);
+}
+
+int control_parse(const char *req, ctl_req_t *out)
+{
+    if (!req || !out) return -EINVAL;
+    memset(out, 0, sizeof *out);
+
+    /* showshm 是 status 的别名：同一个动词，两个名字。
+     * 别名在协议层认，客户端就只是转发，不用知道谁是谁的别名。 */
+    if (strstr(req, "\"status\"") || strstr(req, "\"showshm\"")) {
+        out->cmd = CTL_CMD_STATUS;
+        return 0;
+    }
+
+    /* 状态机不是作者的黑箱：运维发现服务卡住时，第一件事是看表。 */
+    if (strstr(req, "\"reload\"")) {
+        out->cmd = CTL_CMD_RELOAD;
+        return 0;
+    }
+
+    if (strstr(req, "\"table\"")) {
+        out->cmd = CTL_CMD_TABLE;
+        return 0;
+    }
+
+    if (strstr(req, "\"shutdown\"")) {
+        if (parse_field(req, "\"action\"", out->action, sizeof out->action) < 0)
+            return -EINVAL;
+        /* 白名单，不是"猜"：认不出来的一律拒绝，绝不默认一个动作 */
+        if (strcmp(out->action, "reboot")   != 0 &&
+            strcmp(out->action, "poweroff") != 0 &&
+            strcmp(out->action, "halt")     != 0)
+            return -EINVAL;
+        out->cmd = CTL_CMD_SHUTDOWN;
+        return 0;
+    }
+
+    const int is_start   = strstr(req, "\"start\"")   != NULL;
+    const int is_stop    = strstr(req, "\"stop\"")    != NULL;
+    const int is_trigger = strstr(req, "\"trigger\"") != NULL;
+    if (!is_start && !is_stop && !is_trigger) return -EINVAL;
+
+    if (parse_name(req, out->name, sizeof out->name) < 0) return -EINVAL;
+    out->cmd = is_trigger ? CTL_CMD_TRIGGER
+             : is_start   ? CTL_CMD_START : CTL_CMD_STOP;
+    return 0;
+}
+
+int control_render_err(const char *msg, char *out, size_t cap)
+{
+    int w = snprintf(out, cap, "{\"ok\":false,\"error\":\"%s\"}\n", msg);
+    if (w < 0) return -EIO;
+    if ((size_t)w >= cap) return -ENOSPC;
+    return 0;
+}
+
+/* 这一档是"这个服务的死活消息有多可信"。
+ * 不显示它，停干净和没停干净在 status 里长得一样。 */
+/* "为什么在停"的单值来源。SC_ESCALATED 是"怎么停的"，不是第二个原因 ——
+ * 它和 SC_REQUEST 是同一个格子的两种取值，不是叠加的两个标志。 */
+static const char *cause_name(stop_cause_t c)
+{
+    switch (c) {
+    case SC_NONE:      return "none";
+    case SC_REQUEST:   return "request";
+    case SC_ESCALATED: return "escalated";
+    case SC_DEPFAIL:   return "depfail";
+    }
+    return "?";
+}
+
+static const char *type_name(const service_t *s)
+{
+    switch (s->type) {
+    case ST_PROCESS:   return "process";
+    case ST_ONESHOT:   return "oneshot";
+    case ST_INTERNAL:  return "internal";
+    case ST_BGPROCESS: return "bgprocess";
+    case ST_SCRIPTED:  return "scripted";
+    case ST_TRIGGERED: return "triggered";
+    }
+    return "?";
+}
+
+/* 配额位图转文字：生效的才列出来。写了没生效的已经在启动日志里 warn 过，
+ * 这里如实反映"真限住了什么"。 */
+static void limits_str(const service_t *s, char *buf, size_t cap)
+{
+    buf[0] = '\0';
+    if (!s->pids_limit && s->cpus <= 0) return;
+    snprintf(buf, cap, "%s%s%s",
+             (s->cg_limits & 1) ? "pids" : "",
+             (s->cg_limits & 1) && (s->cg_limits & 2) ? "," : "",
+             (s->cg_limits & 2) ? "cpu" : "");
+    if (!buf[0]) snprintf(buf, cap, "none");
+}
+
+static const char *iso_name(const service_t *s)
+{
+    /* 运行中用 cg_ok，停下之后用 cg_used —— 见 svcdef.h 的说明 */
+    if (s->cg_ok || s->cg_used) return "cgroup";
+    if (s->pgid > 0) return "pgroup";
+    return "none";
+}
+
+int control_render_status(const service_t *svcs, int n, char *out, size_t cap)
+{
+    size_t off = 0;
+
+#define APPEND(...) do {                                                      \
+        if (off >= cap) return -ENOSPC;                                       \
+        int w_ = snprintf(out + off, cap - off, __VA_ARGS__);                  \
+        if (w_ < 0) return -EIO;                                              \
+        if ((size_t)w_ >= cap - off) return -ENOSPC;                           \
+        off += (size_t)w_;                                                    \
+    } while (0)
+
+    APPEND("{\"ok\":true,\"n\":%d,\"svc\":[", n);
+    for (int i = 0; i < n; i++) {
+        const service_t *s = &svcs[i];
+        char lims[16];
+        limits_str(s, lims, sizeof lims);
+        APPEND("%s{\"name\":\"%s\",\"type\":\"%s\",\"state\":\"%s\","
+               "\"desired\":\"%s\","
+               "\"pid\":%d,\"restarts\":%u,\"fail\":\"%s\",\"settled\":%d,"
+               "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\"}",
+               i ? "," : "",
+               s->name, type_name(s), state_name(s->cur),
+               s->desired == D_UP ? "up" : "down",
+               (int)s->pid, s->restarts, fail_name(s->fail), s->settled,
+               cause_name(s->stop_cause), iso_name(s), lims);
+    }
+    APPEND("]}\n");
+#undef APPEND
+    return 0;
+}
+
+int control_render_one(const service_t *s, char *out, size_t cap)
+{
+    char lims[16];
+    limits_str(s, lims, sizeof lims);
+    int w = snprintf(out, cap,
+        "{\"ok\":true,\"svc\":{\"name\":\"%s\",\"type\":\"%s\",\"state\":\"%s\","
+        "\"desired\":\"%s\","
+        "\"pid\":%d,\"restarts\":%u,\"fail\":\"%s\",\"settled\":%d,"
+        "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\"}}\n",
+        s->name, type_name(s), state_name(s->cur),
+        s->desired == D_UP ? "up" : "down",
+        (int)s->pid, s->restarts, fail_name(s->fail), s->settled,
+        cause_name(s->stop_cause), iso_name(s), lims);
+    if (w < 0) return -EIO;
+    if ((size_t)w >= cap) return -ENOSPC;
+    return 0;
+}
+
+int control_render_table(char *out, size_t cap)
+{
+    size_t off = 0;
+
+#define APPEND(...) do {                                                      \
+        if (off >= cap) return -ENOSPC;                                       \
+        int w_ = snprintf(out + off, cap - off, __VA_ARGS__);                  \
+        if (w_ < 0) return -EIO;                                              \
+        if ((size_t)w_ >= cap - off) return -ENOSPC;                           \
+        off += (size_t)w_;                                                    \
+    } while (0)
+
+    const int n = state_edge_count();
+    APPEND("{\"ok\":true,\"n\":%d,\"edges\":[", n);
+    for (int i = 0; i < n; i++) {
+        why_t w; state_t f, t;
+        if (state_edge(i, &w, &f, &t) < 0) continue;
+        APPEND("%s{\"why\":\"%s\",\"from\":\"%s\",\"to\":\"%s\"}",
+               i ? "," : "", why_name(w), state_name(f), state_name(t));
+    }
+    APPEND("]}\n");
+#undef APPEND
+    return 0;
+}
+
+int control_render_shutdown(const char *action, char *out, size_t cap)
+{
+    int w = snprintf(out, cap, "{\"ok\":true,\"action\":\"%s\"}\n", action);
+    if (w < 0) return -EIO;
+    if ((size_t)w >= cap) return -ENOSPC;
+    return 0;
+}
+
+int control_respond(const char *req, const service_t *svcs, int n,
+                    char *out, size_t cap)
+{
+    ctl_req_t q;
+    if (control_parse(req, &q) < 0 || q.cmd != CTL_CMD_STATUS)
+        return control_render_err("unknown command", out, cap);
+    return control_render_status(svcs, n, out, cap);
+}

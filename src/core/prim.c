@@ -1,0 +1,282 @@
+#include "core/prim.h"
+#include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int prim_spawn(char *const argv[], char *const envp[], const char *join_file,
+               int out_mode, int *out_rd, pid_t *out_pid)
+{
+    return prim_spawn_at(argv, envp, join_file, NULL, out_mode, out_rd, out_pid);
+}
+
+int prim_spawn_at(char *const argv[], char *const envp[], const char *join_file,
+                  const char *wd, int out_mode, int *out_rd, pid_t *out_pid)
+{
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) < 0)
+        return -errno;
+
+    int op[2] = { -1, -1 };
+    if (out_mode == PRIM_OUT_PIPE) {
+        /* 写端保持阻塞（子进程写满时该死等，而不是丢日志）；
+         * 读端在父进程侧设成非阻塞，主循环才能一次读完不卡住。 */
+        if (pipe2(op, O_CLOEXEC) < 0) {
+            int e = errno;
+            close(pfd[0]); close(pfd[1]);
+            return -e;
+        }
+    }
+
+    pid_t p = fork();
+    if (p < 0) {
+        int e = errno;
+        close(pfd[0]); close(pfd[1]);
+        if (op[0] >= 0) { close(op[0]); close(op[1]); }
+        return -e;
+    }
+
+    if (p == 0) {
+        /* 子进程：这四步任何一步漏掉都会变成"服务收不到自己的子进程"。 */
+        close(pfd[0]);
+        /* 脱离终端。setsid 顺带让子进程成为新进程组的组长 ——
+         * 没有 cgroup 时，降级路径靠 kill(-pid) 杀整组，所以这一条是承重的。
+         * setsid 只在"调用者已是组长"时才失败，fork 出来不可能，兜底一次。 */
+        if (setsid() < 0) (void)setpgid(0, 0);
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, NULL);   /* 恢复 mask（父进程屏蔽了 SIGCHLD） */
+
+        /* 信号处置也要复位。掩码只管"暂存"，处置是另一回事：
+         * 被 SIG_IGN 掉的信号在 exec 之后仍然是 SIG_IGN，而且 POSIX 规定
+         * shell 不能 trap 一个启动时就已忽略的信号 —— 于是服务里的 trap
+         * 静默失效，term-signal 发下去也没人接。
+         *
+         * 这不是假想：由 `cmd &` 或 docker run -d 之类的父进程启动时，
+         * SIGINT/SIGQUIT 天生就是 SIG_IGN。init 的职责是给服务一份干净的
+         * 开始，所以这几个在这里复位成默认动作。
+         * 不动 SIGPIPE：服务自己按需忽略它是合法用法。 */
+        static const int reset[] = { SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGCHLD };
+        for (size_t ri = 0; ri < sizeof reset / sizeof reset[0]; ri++)
+            (void)signal(reset[ri], SIG_DFL);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, 0); close(devnull); }
+
+        /* 输出重定向放在 exec 之前：服务在哪一行崩的，那一行就在日志里。
+         * dup2 会清掉 O_CLOEXEC，所以 exec 之后 1/2 还在；原件自己关掉。
+         * 两个流接同一个写端 —— 同一 inode、同一写偏移，顺序天然保留。 */
+        if (out_mode == PRIM_OUT_PIPE) {
+            close(op[0]);
+            (void)dup2(op[1], STDOUT_FILENO);
+            (void)dup2(op[1], STDERR_FILENO);
+            if (op[1] > STDERR_FILENO) close(op[1]);
+        } else if (out_mode == PRIM_OUT_NULL) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) {
+                (void)dup2(dn, STDOUT_FILENO);
+                (void)dup2(dn, STDERR_FILENO);
+                if (dn > STDERR_FILENO) close(dn);
+            }
+        }
+
+        /* 投名状：在 exec 之前归属，窗口为零。写失败不阻止启动 ——
+         * 没有笼子的服务仍然能跑，只是杀不干净它的后代。 */
+        if (join_file) {
+            int jf = open(join_file, O_WRONLY | O_CLOEXEC);
+            if (jf >= 0) {
+                char b[24];
+                int n = snprintf(b, sizeof b, "%d", (int)getpid());
+                if (n > 0) (void)!write(jf, b, (size_t)n);
+                close(jf);
+            }
+        }
+
+        /* 切目录放在 exec 之前、投名状之前：失败要能通过握手管道报出去，
+         * 让 pilot 看见"启动失败"而不是"服务起来了但行为诡异"。 */
+        if (wd && chdir(wd) < 0) {
+            int ce = errno;
+            (void)!write(pfd[1], &ce, sizeof ce);
+            _exit(127);
+        }
+
+        /* envp 为 NULL 才继承：有 envp 就彻底换掉环境。
+         * 注意 execvpe 的 PATH 搜索用的是**调用者**的 PATH，不是 envp 里的 ——
+         * 所以 command 写绝对路径才稳。 */
+        if (envp)
+            execvpe(argv[0], argv, envp);
+        else
+            execvp(argv[0], argv);
+        int e = errno;
+        (void)!write(pfd[1], &e, sizeof e);   /* 只有 exec 失败才走到这里 */
+        _exit(127);
+    }
+
+    /* 父进程：等握手。成功则读到 EOF（管道被 exec 关掉），失败则读到 errno。 */
+    close(pfd[1]);
+    int e = 0;
+    ssize_t n;
+    do {
+        n = read(pfd[0], &e, sizeof e);
+    } while (n < 0 && errno == EINTR);
+    close(pfd[0]);
+
+    /* out_rd 声明成 NONNULL，编译器据此把 NULL 比较判成 bug；
+     * 这里确实要写它，所以先断言一次再写。 */
+    const int failed = (n > 0) ? -e : (n < 0 ? -errno : 0);
+    if (failed) {
+        (void)kill(p, SIGKILL);
+        (void)waitpid(p, NULL, 0);   /* waive:C2 waive:C3 清理循环：只要 PID 不泄漏 status 就无用；对象已被 SIGKILL，短阻塞可接受 */
+        if (out_mode == PRIM_OUT_PIPE) { close(op[0]); *out_rd = -1; }
+        return failed;
+    }
+
+    if (out_mode == PRIM_OUT_PIPE) {
+        close(op[1]);                       /* 父进程不留写端，否则永远等不到 EOF */
+        (void)fcntl(op[0], F_SETFL, O_NONBLOCK);
+        *out_rd = op[0];
+    } else if (out_rd) {
+        *out_rd = -1;
+    }
+    *out_pid = p;
+    return 0;
+}
+
+int prim_reap(pid_t *out_pid, int *out_status)
+{
+    int st = 0;
+    pid_t p;
+    do {
+        p = waitpid(-1, &st, WNOHANG);
+    } while (p < 0 && errno == EINTR);
+
+    if (p > 0)  { *out_pid = p; *out_status = st; return 0; }
+    if (p == 0) return 1;
+    if (errno == ECHILD) return 1;
+    return -errno;
+}
+
+int prim_read_file(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t n;
+    do { n = read(fd, buf, cap - 1); } while (n < 0 && errno == EINTR);
+    int e = errno;
+    close(fd);
+    if (n < 0) return -e;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+int prim_write_str(const char *path, const char *s)
+{
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t len = strlen(s), off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, s + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+int prim_mkdir_p(const char *path, mode_t mode)
+{
+    char tmp[512];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof tmp) return -ENAMETOOLONG;
+    memcpy(tmp, path, len + 1);
+    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, mode) < 0 && errno != EEXIST) return -errno;
+        *p = '/';
+    }
+    if (mkdir(tmp, mode) < 0 && errno != EEXIST) return -errno;
+    return 0;
+}
+
+int prim_kill(pid_t pid, int sig)
+{
+    if (kill(pid, sig) < 0) return -errno;
+    return 0;
+}
+
+int prim_subreaper(void)
+{
+    return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 ? -errno : 0;
+}
+
+/* ---- 能力探测（原 caps.c） ---- */
+
+int caps_is_dir(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int caps_is_file(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+int prim_umount_all(void)
+{
+    static char buf[16384];
+    static char mps[48][96];
+
+    const int len = prim_read_file("/proc/self/mounts", buf, sizeof buf - 1);
+    if (len <= 0) return len;
+
+    int n = 0;
+    char *p = buf, *end = buf + len;
+    while (p < end && n < 48) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        char *le = nl ? nl : end;
+
+        char *sp1 = memchr(p, ' ', (size_t)(le - p));
+        if (sp1) {
+            char *mp  = sp1 + 1;
+            char *sp2 = memchr(mp, ' ', (size_t)(le - mp));
+            if (sp2) {
+                size_t mlen = (size_t)(sp2 - mp);
+                if (mlen > 0 && mlen < sizeof mps[0] && !(mlen == 1 && mp[0] == '/')) {
+                    memcpy(mps[n], mp, mlen);
+                    mps[n][mlen] = '\0';
+                    n++;
+                }
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+
+    int done = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const int fl = pass == 0 ? 0 : MNT_DETACH;
+        for (int i = n - 1; i >= 0; i--) {
+            if (!mps[i][0]) continue;
+            if (umount2(mps[i], fl) == 0) {
+                if (pass == 0) done++;
+                mps[i][0] = '\0';
+            }
+        }
+    }
+    return done;
+}

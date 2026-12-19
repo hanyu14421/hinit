@@ -1,0 +1,447 @@
+#include "svc/sched.h"
+
+#include "core/prim.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void settle_exit(service_t *s, int ok, int signaled, uint64_t now);
+
+/* bgprocess 组空探测的间隔。500ms 是折中：孙子的死没人通知，
+ * 只能问；问得太勤是空转，问得太懒，"服务已经死了"会晚半秒才被发现。 */
+#define PILOT_PROBE_MS 500u
+
+uint64_t pilot_backoff_ms(const service_t *s)
+{
+    uint64_t base = s->restart_delay_ms ? s->restart_delay_ms : 100;
+    unsigned sh = s->restarts > 6 ? 5 : (s->restarts > 0 ? s->restarts - 1 : 0);
+    uint64_t v = base << sh;
+    return v > 60000 ? 60000 : v;
+}
+
+int pilot_start(service_t *s, uint64_t now)
+{
+    if (s->cur != S_DOWN && s->cur != S_FAILED)
+        return 0;                              /* 幂等 */
+
+    /* 上次的停因到这里作废：又要起了，"上次为什么停"不再是当前问题。 */
+    s->stop_cause = SC_NONE;
+
+    if (s->type == ST_TRIGGERED && !s->triggered) {
+        /* 别人说"起"不算数，得有人 trigger 一次。dinit 的 bring_up() 在这里
+         * 直接返回、什么都不做 —— 服务停在"想起来但没起"的位置，
+         * 和"依赖不满足"是两回事，所以不能借用依赖的理由去表达。
+         * 这里只 return 0，态不动：DOWN 就是"还没起来"的诚实说法。 */
+        return 0;
+    }
+
+    if (s->type == ST_INTERNAL || s->type == ST_TRIGGERED) {
+        /* 没有进程可起。依赖是否满足由 reconcile 判过才调进来，所以这里
+         * 只做一件事：把态推上去。不走 STARTING —— 那个态的语义是
+         * "已 fork，未确认"，internal 根本没有 fork 这一步。
+         * 也不置 done：done 是 oneshot 的"跑完过"，internal 靠 UP 表达就绪，
+         * 停了就该重新算不满足，否则依赖会一直以为它还在。 */
+        if (state_go(&s->cur, W_READY) < 0)
+            return -EPERM;
+        svc_log(s, "up (%s)", s->type == ST_TRIGGERED ? "triggered" : "internal");
+        return 0;
+    }
+
+    if (state_go(&s->cur, W_START) < 0)
+        return -EPERM;
+
+    /* 笼子先建好：已存在的目录会被 cgroup_open 清空重建，
+     * 否则新 pid 会和上辈子的进程躺在同一个 cgroup 里。 */
+    char join[CG_PATH_MAX + 16];
+    join[0] = '\0';
+    s->cg_ok = 0;
+    s->cg_used = 0;
+    if (cgroup_probe() && cgroup_open(s->cg_path, sizeof s->cg_path, s->name) == 0) {
+        s->cg_ok = 1;
+        s->cg_used = 1;
+        if (cgroup_procs_path(join, sizeof join, s->cg_path) < 0) join[0] = '\0';
+    } else if (!s->cg_warned) {
+        /* C5：降级必须留痕，且只说一次（重启循环里不刷屏）。
+         * 没有笼子时靠进程组，杀得掉同组后代，杀不掉自己 setsid 的孙子。 */
+        svc_log(s, cgroup_probe()
+                    ? "cgroup open failed, falling back to process group"
+                    : "no cgroup, falling back to process group (setsid children escape)");
+        s->cg_warned = 1;
+    }
+
+    /* 配额跟着笼子走：没有笼子就没有"这个服务的全部后代"这个集合，
+     * 限额无从谈起。写了却没生效必须留痕 —— 静默不生效比直接报错更糟，
+     * 因为它会让人以为"限住了"。 */
+    if (s->cg_ok && (s->pids_limit || s->cpus > 0)) {
+        int got = 0;
+        cgroup_enable_limits(s->cg_path);
+        if (s->pids_limit) {
+            int r2 = cgroup_set_pids(s->cg_path, s->pids_limit);
+            if (r2 == 0) got |= 1;
+            else if (!s->quota_warned) {
+                svc_log(s, "pids-limit 未生效（%s），内核可能没编 CONFIG_CGROUP_PIDS",
+                        r2 == -ENOTSUP ? "没有 pids.max" : strerror(-r2));
+                s->quota_warned = 1;
+            }
+        }
+        if (s->cpus > 0) {
+            int r2 = cgroup_set_cpu(s->cg_path, s->cpus);
+            if (r2 == 0) got |= 2;
+            else if (!s->quota_warned) {
+                svc_log(s, "cpus 未生效（%s），内核可能没编 CONFIG_CFS_BANDWIDTH",
+                        r2 == -ENOTSUP ? "没有 cpu.max" : strerror(-r2));
+                s->quota_warned = 1;
+            }
+        }
+        s->cg_limits = got;
+    } else if (!s->cg_ok && (s->pids_limit || s->cpus > 0) && !s->quota_warned) {
+        svc_log(s, "配额被忽略：没有 cgroup，限不住这个服务的全部后代");
+        s->quota_warned = 1;
+    }
+
+    /* 上一条管道的数据读不完了（服务已经死了或正在重启）。
+     * 先关掉：close 会顺带把 fd 从 epoll 摘掉，不会留一个注册在里面的死人。 */
+    if (s->out_r >= 0) {
+        close(s->out_r);
+        s->out_r = -1;
+        s->out_reg = 0;
+        s->out_len = 0;
+    }
+
+    const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+                 : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
+                 : PRIM_OUT_NONE;
+
+    pid_t p = 0;
+    int rd = -1;
+    int r = prim_spawn_at(s->argv, s->envp, join[0] ? join : NULL,
+                          s->working_dir, om, &rd, &p);
+    if (r == 0) {
+        s->out_r = rd;
+        s->out_owner_pid = p;
+    }
+    if (r < 0) {
+        s->fail = F_EXEC;
+        s->pid  = 0;
+        s->restarts++;
+
+        /* exec 失败也必须服从重启策略。原实现直接进退避，
+         * 于是 restart=never 的服务 exec 失败会永远重试 ——
+         * 一个"永不重启"配置被无声地改成了"一直重启"。 */
+        const int give_up = (s->restart == RS_NEVER) ||
+                            (s->restart_max && s->restarts > s->restart_max);
+        if (give_up) {
+            /* 一次都没起来过，就不该在 FAILED 上留影子：
+             * 从 STARTING 一步落到 DOWN，fail=F_EXEC 记住原因。 */
+            (void)state_go(&s->cur, W_SPAWN_GAVE_UP);
+            s->settled = 1;               /* 不是用户要停，是系统放弃 */
+            svc_log(s, "exec failed, giving up");
+            return r;
+        }
+        (void)state_go(&s->cur, W_SPAWN_FAILED);
+        s->next_ms = now + pilot_backoff_ms(s);
+        svc_log(s, "exec failed -> backoff");
+        return r;
+    }
+
+    s->pid    = p;
+    s->pgid   = p;          /* setsid 保证它是组长 */
+    s->fail   = F_NONE;
+    /* oneshot 的"启动完成"是"它退出了"。不给它一个期限，一个卡住的 oneshot
+     * 会把依赖它的服务永远拖在 DOWN —— 没有日志，没有错误，只有一个不动的表。 */
+    if (s->type == ST_ONESHOT && s->start_timeout_ms)
+        s->start_deadline_ms = now + s->start_timeout_ms;
+    s->status = 0;
+
+    if (s->type == ST_SCRIPTED) {
+        /* 启动脚本还在跑。UP 的意思是"就绪"，现在还不能说 ——
+         * 这是 scripted 和 process 唯一的不同：STARTING 横跨整个脚本执行期，
+         * 不是到 exec 成功为止。脚本退出的那一刻由 pilot_on_exit 推上去。 */
+        if (s->start_timeout_ms) s->start_deadline_ms = now + s->start_timeout_ms;
+        svc_log(s, "start script running");
+        return 0;
+    }
+
+    (void)state_go(&s->cur, W_SPAWNED);
+    svc_log(s, "started");
+    return 0;
+}
+
+/* ---- 隔离的两档 ----
+ * 有笼子就用笼子，没有就退回进程组。这不是两个功能，是同一个问题的两个精度：
+ *   cgroup：杀"这个服务的全部后代"，包括自己 setsid 逃走的孙子；
+ *   pgroup：只杀同一个进程组，setsid 过的孙子逃得掉。
+ * 精度必须能被读出来（status 的 iso 字段），否则运维无法判断
+ * "停干净了"到底是哪一种干净。
+ * 子进程在 prim_spawn 里 setsid()，所以 pgid == pid。 */
+
+int pilot_alive_in(const service_t *s)
+{
+    if (s->cg_ok) return cgroup_count(s->cg_path) > 0;
+    if (s->pgid > 0 && kill(-s->pgid, 0) == 0) return 1;
+    return 0;
+}
+
+void pilot_kill_hard(service_t *s)
+{
+    if (s->cg_ok) (void)cgroup_kill(s->cg_path);
+    else if (s->pgid > 0) (void)kill(-s->pgid, SIGKILL);
+}
+
+/* 主进程结束 = 这个服务的进程组到此为止。
+ * 笼子里剩下的都是它留下的孤儿，一起清掉（systemd 的 KillMode=control-group
+ * 就是这个意思）。不清的话，一个 `sh -c "daemon & exit"` 就能把服务表
+ * 和真实进程完全脱钩：表里写着 down，机器上还跑着。 */
+/* 降级档的日志尾巴。cgroup 档的"停了"和 pgroup 档的"停了"不是同一句话：
+ * 前者是"这个服务的全部后代都没了"，后者是"这个进程组没了，后代可能还在"。 */
+static const char *iso_tail(const service_t *s)
+{
+    /* 用 cg_used 而不是 cg_ok：日志写在停止之后，那时笼子已经拆了。
+     * 拿 cg_ok 判断会把每次 cgroup 停止都说成降级。 */
+    return s->cg_used ? "" : " [pgroup: setsid children may survive]";
+}
+
+static void settle_group(service_t *s)
+{
+    if (s->cg_ok) {
+        if (cgroup_count(s->cg_path) > 0) {
+            (void)cgroup_kill(s->cg_path);
+            svc_log(s, "killed leftover children in cgroup");
+        }
+        if (cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
+        return;
+    }
+    /* pgroup 档：无条件补一刀。组里没人时是 ESRCH，无害；
+     * 但"看起来空了"不能成为跳过这一刀的理由 —— 那正是降级档最容易骗人的地方。 */
+    if (s->pgid > 0) {
+        if (pilot_alive_in(s))
+            svc_log(s, "killed leftover children in pgroup");
+        (void)kill(-s->pgid, SIGKILL);
+    }
+}
+
+void pilot_on_exit(service_t *s, int status, uint64_t now)
+{
+    s->status = status;
+    s->pid    = 0;
+    s->start_deadline_ms = 0;      /* 退出了，启动过程结束（成功或失败） */
+
+    /* scripted 在 STARTING 里退出 = 启动脚本结束，退出码决定成败。
+     * 必须在下面的通用退出处理之前：那套代码假设"退出 = 服务结束"，
+     * 而这里退出恰恰意味着"服务刚开始"。 */
+    if (s->type == ST_SCRIPTED && s->cur == S_STARTING) {
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            s->start_deadline_ms = 0;
+            s->fail = F_NONE;
+            (void)state_go(&s->cur, W_READY);
+            svc_log(s, "start script ok -> up");
+        } else {
+            s->fail = WIFSIGNALED(status) ? F_SIGNALED : F_EXIT;
+            svc_log(s, "start script failed");
+            settle_exit(s, 0, WIFSIGNALED(status), now);
+        }
+        return;
+    }
+
+    /* bgprocess：主进程只是发射架。它退了、组里还有人，服务就还在跑。
+     * 必须在 settle_group 之前拦下 —— 那一步会把组里的孙子当成"主进程
+     * 留下的孤儿"杀掉，正好把 bgprocess 要守护的对象一个个清空。 */
+    /* 只认 UP：STARTING 的语义是"已 fork，未确认"，那时主进程秒退
+     * 是启动失败，不是"发射架正常退出"。 */
+    if (s->cur == S_UP && s->type == ST_BGPROCESS && pilot_alive_in(s)) {
+        s->probe_ms = now + PILOT_PROBE_MS;
+        svc_log(s, "main exited, group alive (bgprocess)");
+        return;
+    }
+
+    /* 不在停止流程里时才立刻清；停止流程有自己的宽限期，不能在这里抢跑。 */
+    if (s->cur != S_STOPPING)
+        settle_group(s);
+
+    const int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+
+    /* oneshot 跑成功就再也不会 UP 了，但依赖它的服务等的是"这件事做完了"，
+     * 不是"它还在跑"。done 就是这个事实的载体。 */
+    if (ok && s->type == ST_ONESHOT)
+        s->done = 1;
+
+    /* 显式停止：唯一能进 STOPPING→DOWN 而不重启的路径 */
+    if (s->cur == S_STOPPING) {
+        /* 主进程走了，但笼子里还有它的子孙。落 DOWN 就是撒谎：
+         * DOWN 的意思是"这里没有活着的东西"。留在 STOPPING 等宽限期，
+         * 到期由 reconcile 用 cgroup.kill 一起清掉。 */
+        if (pilot_alive_in(s)) {
+            svc_log(s, s->cg_ok ? "main exited, children still in cgroup"
+                                : "main exited, children still in pgroup");
+            return;
+        }
+        const stop_cause_t cause = s->stop_cause;
+        (void)state_go(&s->cur, W_STOPPED);
+        s->stop_deadline_ms = 0;
+        /* stop_cause 不清：DOWN 状态下它表示"上次为什么停的"，
+         * 下一次 pilot_start 才清。和 dinit 的 stop_reason 一样 ——
+         * "它停了"和"它怎么停的"是两个问题，后者查不到就没法排查。 */
+        if (s->cg_ok) {
+            /* 笼子已经空了，拆掉。拆不掉不是错误（可能是别的进程还在退），
+             * 但目录留着会让下次 cgroup_open 走"清空重建"路径，仍然正确。 */
+            if (cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
+        }
+        /* 降级档的停止日志必须带尾巴：这条"stopped"和 cgroup 档的"stopped"
+         * 不是同一句话，读日志的人有权知道差别。 */
+        svc_log(s, "%s%s",
+                cause == SC_ESCALATED   ? "stopped (SIGKILL after timeout)" :
+                cause == SC_DEPFAIL     ? "stopped (hard dependency lost)"   : "stopped",
+                iso_tail(s));
+        return;
+    }
+
+    settle_exit(s, ok, WIFSIGNALED(status), now);
+}
+
+/* 进程没了之后该怎么办：重启策略、次数上限、退避。
+ * 两条路都要走它：正常收到 SIGCHLD，和 bgprocess 发现组空了。 */
+static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
+{
+    int want_restart = (s->restart == RS_ALWAYS) ||
+                       (!ok && s->restart == RS_ON_FAIL);
+    if (ok && s->type == ST_ONESHOT)
+        want_restart = 0;
+
+    /* ---- 不重启 ---- */
+    if (!want_restart) {
+        /* 失败但决定不重启：状态落 DOWN，fail 原因留下来 ——
+         * 否则 status 里只有一个 down，看不出上次是正常退出还是挂了。 */
+        if (!ok)
+            s->fail = signaled ? F_SIGNALED : F_EXIT;
+        (void)state_go(&s->cur, W_EXITED);
+        s->settled = 1;                   /* restart=never 的结束不是"用户要停" */
+        svc_log(s, ok ? "exited ok%s" : "failed, no restart%s", iso_tail(s));
+        return;
+    }
+
+    /* ---- 要重启：先看次数 ---- */
+    s->restarts++;
+    if (s->restart_max && s->restarts > s->restart_max) {
+        (void)state_go(&s->cur, W_GAVE_UP);
+        s->settled = 1;
+        svc_log(s, "gave up (max restarts)");
+        return;
+    }
+
+    if (ok) {
+        /* RS_ALWAYS 下的正常退出：不标 FAILED（服务没坏），落 DOWN 带退避 */
+        (void)state_go(&s->cur, W_EXITED_RETRY);
+        s->next_ms = now + pilot_backoff_ms(s);
+        svc_log(s, "exited ok -> restart scheduled");
+        return;
+    }
+
+    s->fail = signaled ? F_SIGNALED : F_EXIT;
+    (void)state_go(&s->cur, W_EXITED_FAILED);
+    s->next_ms = now + pilot_backoff_ms(s);
+    svc_log(s, "failed -> retry scheduled");
+}
+
+void pilot_group_gone(service_t *s, uint64_t now)
+{
+    /* 组空了。没有收尸，所以退出码不可知 —— 按"非 0"处理：
+     * 一个不知道怎么就没了的东西，不该被记成正常退出。 */
+    s->probe_ms = 0;
+    s->pid      = 0;
+    /* 组空了，笼子也该拆。拆不掉不算错：目录留着，下次 cgroup_open
+     * 走"清空重建"的路径，仍然正确。 */
+    if (s->cg_ok && cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
+    settle_exit(s, 0, 0, now);
+}
+
+int pilot_stop(service_t *s, uint64_t now)
+{
+    return pilot_stop_why(s, now, W_STOP);
+}
+
+int pilot_stop_why(service_t *s, uint64_t now, why_t why)
+{
+    if (s->cur != S_UP && s->cur != S_STARTING)
+        return 0;
+
+    if (s->type == ST_SCRIPTED) {
+        if (state_go(&s->cur, why) < 0) return -EPERM;
+        s->stop_cause        = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
+        s->start_deadline_ms = 0;
+        s->stop_deadline_ms  = now + (s->stop_timeout_ms ? s->stop_timeout_ms : 3000);
+
+        if (!s->stop_argv) {
+            /* 没有停止脚本 = 没有要等的东西。停在 STOPPING 等一件不会发生的事，
+             * 只能等到宽限期然后 SIGKILL 一个不存在的进程。 */
+            (void)state_go(&s->cur, W_STOPPED);
+            s->stop_deadline_ms = 0;
+            svc_log(s, "down (scripted, no stop-command)");
+            return 0;
+        }
+
+        /* 停止脚本的输出也走同一套收集，不然 "为什么停不掉" 就只能靠猜。 */
+        const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+                     : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
+                     : PRIM_OUT_NONE;
+        pid_t p = 0;
+        int rd = -1;
+        if (s->out_r >= 0) { close(s->out_r); s->out_r = -1; s->out_reg = 0; s->out_len = 0; }
+        int r = prim_spawn_at(s->stop_argv, s->envp, NULL,
+                              s->working_dir, om, &rd, &p);
+        if (r < 0) {
+            /* 停不下来比停得慢更糟：脚本都起不来，就别等了。 */
+            (void)state_go(&s->cur, W_STOPPED);
+            s->stop_deadline_ms = 0;
+            svc_log(s, "stop script exec failed, down anyway");
+            return r;
+        }
+        s->out_r = rd;
+        s->out_owner_pid = p;
+        s->pid  = p;
+        s->pgid = p;
+        svc_log(s, "stop script running");
+        return 0;
+    }
+
+    if (s->type == ST_INTERNAL || s->type == ST_TRIGGERED) {
+        /* 没有进程可等，一步到 DOWN。不走 STOPPING：
+         * "已发 SIGTERM，等宽限期"对这里是假话。 */
+        s->stop_cause = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
+        (void)now;
+        if (state_go(&s->cur, W_STOPPED) < 0)
+            return -EPERM;
+        svc_log(s, "down (%s)", s->type == ST_TRIGGERED ? "triggered" : "internal");
+        return 0;
+    }
+
+    if (state_go(&s->cur, why) < 0)
+        return -EPERM;
+
+    /* 宽限期从这里起算。它是 STOPPING 唯一通向 DOWN 的出边 ——
+     * 没有它，不理 SIGTERM 的服务永远停在这里，start 也救不回来。 */
+    /* 为什么停是给日志看的：SC_REQUEST 和 SC_DEPFAIL 都走同一套 SIGTERM →
+     * SIGKILL，区别只在读日志的人要不要去查"谁让它停的"。 */
+    s->stop_cause       = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
+    s->start_deadline_ms = 0;      /* 有人叫它停，启动超时不再有意义 */
+    s->stop_deadline_ms = now + (s->stop_timeout_ms ? s->stop_timeout_ms : 3000);
+
+    const int tsig = s->term_sig ? s->term_sig : SIGTERM;
+
+    if (s->pid > 0) {
+        int r = prim_kill(s->pid, tsig);
+        if (r == 0 || r == -ESRCH)
+            return 0;               /* ESRCH = 已死，等 SIGCHLD 收尸 */
+        return r;
+    }
+    /* 主进程已经走了，只剩 bgprocess 组里的孙子。它们是这个服务的一部分，
+     * 停止请求当然要发到整个组（prim_kill 只杀单进程）。 */
+    if (s->pgid > 0) {
+        if (kill(-s->pgid, tsig) == 0 || errno == ESRCH) return 0;
+        return -errno;
+    }
+    return 0;
+}

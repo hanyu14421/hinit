@@ -1,0 +1,213 @@
+# hinit
+
+Linux 服务管理器。纯 C，无第三方依赖，既能当 PID 1，也能在容器或用户会话里当普通进程跑。
+
+设计上不用 Job 模型，用**期望状态 + 协调循环**：每个服务只有"要它起来"或"要它停"两种期望，循环每轮看一次实际状态，把差距补上。
+
+- 目标：`c2x`（C23）可编时用 C23，否则退到 C17；两套都要能过
+- 平台：Linux only
+- 依赖：libc
+
+## 编译
+
+需要 meson（>= 0.60）和 ninja。
+
+```sh
+meson setup build
+ninja -C build
+```
+
+默认构建 `hinit`（动态）和 `hinit-static`（静态，给 initramfs 用）。不要静态版：
+
+```sh
+meson setup build -Dstatic_binary=false
+```
+
+指定 C 标准（默认 `c2x`）：
+
+```sh
+meson setup build -Dc_std=c17
+```
+
+跑测试：
+
+```sh
+meson test -C build
+```
+
+## 启动
+
+**当 PID 1：**
+
+```sh
+exec /usr/sbin/hinit
+```
+
+挂载 `proc` / `sys` / `dev`、回收孤儿、关机时卸载并调用 `reboot()`，这些只在 `getpid() == 1` 时发生。
+
+配置文件读 `/etc/hinit.d/*.conf`。零服务会直接关机 —— 服务管理器没有服务就没有用途。
+
+**用户实例：**
+
+```sh
+hinit --user
+```
+
+不挂载、不关机、不碰别人的进程。路径从环境推：
+
+| 用途 | 路径 |
+|---|---|
+| socket | `$XDG_RUNTIME_DIR/hinit.sock`，没有 XDG 时 `$HOME/.hinit.sock` |
+| 日志 | `$XDG_RUNTIME_DIR/hinit/log` |
+| 配置 | `$HINIT_DIR`，否则 `$XDG_CONFIG_HOME/hinit.d`，否则 `~/.config/hinit.d` |
+
+用户实例里 `SIGINT` 等同 `SIGTERM`（Ctrl-C 就是"停"），`shutdown` 被拒绝。
+
+## 服务文件
+
+一个文件一个服务，文件名就是服务名：`/etc/hinit.d/web.conf`。
+
+```conf
+type = process
+command = /usr/bin/myserver --port 8080
+restart = on-fail
+restart-delay = 500
+```
+
+### 全部键
+
+**类型**
+
+| 键 | 值 |
+|---|---|
+| `type` | `process` `oneshot` `internal` `bgprocess` `scripted` `triggered`，必填 |
+
+- `process` —— 有主进程，主进程在就算 up
+- `oneshot` —— 跑一次退出即成功；`start-timeout` 控制等多久
+- `internal` —— 没有进程，只是一组依赖的聚合点
+- `bgprocess` —— 主进程退出了，但进程组里还有人在跑，仍算 up
+- `scripted` —— 启动/停止各跑一个脚本，脚本退出 0 才算就绪
+- `triggered` —— 等 `trigger` 命令推开就绪门
+
+**命令**
+
+| 键 | 说明 |
+|---|---|
+| `command` | 启动命令，空格分词，双引号包住含空格的参数 |
+| `stop-command` | 停止脚本，仅 `scripted` 有效 |
+| `working-dir` | 工作目录，默认继承 |
+
+**生命周期**
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `restart` | `never` | `never` `on-fail` `always` |
+| `restart-delay` | `0` | 毫秒 |
+| `restart-max` | `0` | 连续重启上限，0 = 不限 |
+| `stop-timeout` | `3000` | 毫秒，超时后 SIGKILL |
+| `start-timeout` | `60000` | 毫秒，仅 `oneshot`，0 = 不限 |
+| `term-signal` | `SIGTERM` | 停止信号，支持 `SIGTERM` `SIGINT` `SIGQUIT` `SIGHUP` `SIGUSR1` `SIGUSR2` `SIGKILL` |
+
+**输出与环境**
+
+| 键 | 说明 |
+|---|---|
+| `stdout` | `journal`（默认，进统一日志）`inherit`（跟着 hinit 的终端）`discard`（丢） |
+| `env` | `KEY=VALUE`，空格分隔多条，值带空格加引号 |
+| `env-file` | 环境文件，一行一条 `KEY=VALUE`，`#` 整行注释，空行跳过 |
+
+`env-file` 不做变量展开、不解析引号 —— 它不是脚本。相对路径按服务文件所在目录解析。
+
+默认注入 `PATH`、`HOME=/`、`TERM=linux`，配置里写了同名键就覆盖。
+
+**依赖**
+
+| 键 | 语义 |
+|---|---|
+| `after` | 只排序：它开始了就轮到我，不等它就绪 |
+| `before` | 反向排序 |
+| `depends-on` | 硬依赖：它起不来我不起，它停我也停 |
+| `waits-for` | 软依赖：等它出结果，好坏都放行 |
+| `depends-ms` | 里程碑：启动时是硬依赖，它 up 之后转成软依赖 |
+
+三个都可以加 `.d` 后缀指向一个目录，目录里每个文件名算一条依赖（文件内容不看）：
+
+```conf
+depends-on.d = /etc/hinit.d/boot.d
+waits-for.d  = app.d
+```
+
+装包时丢一个空文件进去、卸包时删掉，主配置不用改。目录里指向不存在的服务只警告，不阻止启动；手写的依赖名字写错直接拒绝启动。
+
+**资源**
+
+| 键 | 说明 |
+|---|---|
+| `pids-limit` | 进程数上限，写 cgroup 的 `pids.max` |
+| `cpus` | CPU 配额，`0.5` = 半个核 |
+
+两个都是可选的。内核没编 `CONFIG_CGROUP_PIDS` / `CONFIG_CFS_BANDWIDTH`、或者没有 cgroup 时自动降级，服务照常启动，只是限不住。是否生效可以从 `hinitctl status` 的 `limits` 字段读出来。
+
+**复用**
+
+| 指令 | 说明 |
+|---|---|
+| `@include` | 把另一个文件并进来，文件必须存在 |
+| `@include-opt` | 同上，文件不存在就跳过 |
+
+```conf
+@include-opt tuning.inc
+```
+
+### 写法约定
+
+- `=` 和 `:` 都行；`+=` 等同 `=`
+- `#` 注释：整行和行尾都认。行尾注释要求 `#` 前面是空白
+- 行尾 `\` 续行
+- 引号内不处理转义
+- 不认识的键直接报错，不静默忽略
+
+## hinitctl
+
+```
+hinitctl status              列出所有服务（别名 showshm）
+hinitctl log [-f] [name]     日志；-f 跟读
+hinitctl reload              重读配置
+hinitctl table               打印状态转移表
+hinitctl start <name>
+hinitctl stop  <name>
+hinitctl trigger <name>      推开 triggered 服务的门
+hinitctl reboot
+hinitctl poweroff
+hinitctl halt
+```
+
+`-u` 连用户实例，可以出现在任意位置。`HINIT_SOCK` 覆盖 socket 路径。
+
+服务端返回 `"ok":true` 时退出码为 0。
+
+控制面是 unix socket 上的 NDJSON，一行一条：
+
+```
+{"cmd":"status"}
+{"cmd":"start","name":"web"}
+{"cmd":"shutdown","action":"reboot"}
+```
+
+## 状态
+
+五个状态：`down` `starting` `up` `stopping` `failed`。每个状态都带一个"为什么在这儿"的理由，`hinitctl table` 能打出来。
+
+停机优先级：`stop` 显式停止永不产生 `failed`，所以重启策略不会把它当成崩溃又拉起来。
+
+## 和 dinit 的关系
+
+服务文件的语法、依赖的四种语义、`.d` 目录、`internal`、`scripted`、`triggered` 都对齐 dinit 0.19+，可以直接搬大部分 dinit 服务描述。
+
+没做的：`socket-listen` 一类的 socket activation、`chain-to`、`inittab` 兼容、每服务独立日志文件。
+
+## 限制
+
+- 不做 dbus、logind
+- cgroup 配额不保证生效（依赖内核配置），降级是正常路径
+- `env` 改完要重启服务才生效
