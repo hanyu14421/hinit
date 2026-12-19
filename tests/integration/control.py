@@ -36,6 +36,13 @@ os.makedirs(run)
 with open(os.path.join(cfg, "app.conf"), "w") as f:
     f.write("type = process\ncommand = /bin/sleep 30\n")
 
+# 信号复位探针：要在启动之前就在配置目录里，才测得到 exec 前的处置。
+# SigIgn 是 64 位掩码，SIGPIPE=13 → 第 (13-1) 位 → 0x1000。
+probe_out = os.path.join(tmp, "sigign.txt")
+with open(os.path.join(cfg, "probe.conf"), "w") as f:
+    f.write('type = process\nrestart = never\n'
+            'command = /bin/sh -c "grep SigIgn /proc/self/status > %s; sleep 5"\n' % probe_out)
+
 sp = os.path.join(run, "hinit.sock")
 env = dict(os.environ, XDG_RUNTIME_DIR=run, HINIT_DIR=cfg, HINIT_NO_CGROUP="1")
 log = open(os.path.join(tmp, "out.log"), "w+")
@@ -165,7 +172,39 @@ for h in holders:
 time.sleep(2.3)                     # 等被占的槽过期
 ok(b'"ok":true' in ask(b'{"cmd":"status"}\n'), "槽过期后控制面恢复正常")
 
-# 6) 退出码
+# 6) 发完请求立刻挂断：应答写不出去，但 init 不许因此死掉
+#
+# 这条曾经真的杀掉过 PID 1，而且一次就中。控制面的写法是"客户端发一行、
+# 我们回一行"，客户端完全可以在 sendall 之后立刻 close —— write() 会先让
+# 内核递一个 SIGPIPE、再返回 EPIPE，默认动作是终止进程，所以进程在拿到
+# 那个 -1 之前就没了，write_all() 里对 errno 的检查根本没机会执行。
+# 修复是 init 忽略 SIGPIPE + 子进程 exec 前复位；这条测试盯的是前者。
+for i in range(10):
+    s = conn()
+    s.sendall(b'{"cmd":"status"}\n')
+    s.close()                       # 不读应答就走人
+    if p.poll() is not None:
+        break
+time.sleep(0.3)
+ok(p.poll() is None,
+   "发请求后立刻挂断 10 次，hinit 仍存活（死于此前的 SIGPIPE）")
+
+# 子进程那一半：init 忽略 SIGPIPE 之后，服务必须拿回默认处置。
+# SIG_IGN 跨 exec 保留，不复位就等于把 init 的选择强加给每个服务。
+# 探针是启动前放进去的 probe.conf（见上），这里只读它的结果。
+sigign = ""
+for _ in range(100):
+    try:
+        sigign = open(probe_out).read().split()[-1]
+        if sigign:
+            break
+    except OSError:
+        pass
+    time.sleep(0.02)
+ok(bool(sigign) and not (int(sigign, 16) & 0x1000),
+   "服务里的 SIGPIPE 是默认处置（SigIgn=%s，第 13 位应为 0）" % (sigign or "读不到"))
+
+# 7) 退出码
 p.terminate()
 try:
     rc = p.wait(timeout=10)

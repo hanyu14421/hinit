@@ -167,8 +167,12 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
          * 这不是假想：由 `cmd &` 或 docker run -d 之类的父进程启动时，
          * SIGINT/SIGQUIT 天生就是 SIG_IGN。init 的职责是给服务一份干净的
          * 开始，所以这几个在这里复位成默认动作。
-         * 不动 SIGPIPE：服务自己按需忽略它是合法用法。 */
-        static const int reset[] = { SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGCHLD };
+         *
+         * SIGPIPE 也在列表里，但理由不同：init 自己必须忽略它（控制面
+         * 的客户端可以在写完请求后立刻挂断，见 svcmgr_run 里那段），
+         * 而"SIG_IGN 跨 exec 保留"意味着不复位就会把 init 的选择强加给
+         * 每一个服务。服务自己想忽略是合法用法，但那是它自己的决定。 */
+        static const int reset[] = { SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGCHLD, SIGPIPE };
         for (size_t ri = 0; ri < sizeof reset / sizeof reset[0]; ri++)
             (void)signal(reset[ri], SIG_DFL);
 

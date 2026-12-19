@@ -511,6 +511,22 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
         }
     }
 
+    /* SIGPIPE 必须在这里就忽略掉，而且要在任何 write 之前。
+     *
+     * 控制面是"客户端发一行、我们回一行"。客户端完全可以在发出请求之后
+     * 立刻关掉连接 —— 超时了、被打断了、脚本里 `hinitctl status | head -1`
+     * 读够一行就走 —— 这时候 write() 会先让内核递一个 SIGPIPE，再返回
+     * EPIPE。默认动作是终止进程，所以进程在拿到那 -1 之前就没了，
+     * write_all() 里对 errno 的检查根本没机会执行。
+     *
+     * PID 1 被 SIGPIPE 杀掉的后果不是"这条响应丢了"，是整个 init 没了：
+     * 之后每次连进来都是 ECONNREFUSED，正在跑的服务也再没人管。
+     * 一个不肯读完应答的客户端不该有这个权力。
+     *
+     * 子进程不受影响：prim.c 在 exec 之前把它复位成 SIG_DFL ——
+     * 服务自己想忽略 SIGPIPE 是合法用法，但那是它自己的决定。 */
+    (void)signal(SIGPIPE, SIG_IGN);
+
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
