@@ -832,7 +832,8 @@ static void load_dep_dirs(config_t *cfg, int idx, const char *dir)
                 if (!strcmp(s->dep_names[i], nm)) { dup = 1; break; }
             if (dup) continue;
 
-            snprintf(cfg->depstr[idx][s->ndeps], CFG_MAX_NAME, "%s", nm);
+            snprintf(cfg->depstr[idx][s->ndeps], CFG_MAX_NAME, "%.*s",
+                     CFG_MAX_NAME - 1, nm);
             s->dep_names[s->ndeps]    = cfg->depstr[idx][s->ndeps];
             s->dep_kind[s->ndeps]     = kind;
             s->dep_from_dir[s->ndeps] = 1;
