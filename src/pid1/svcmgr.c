@@ -80,6 +80,8 @@ static void write_all(int fd, const char *buf, size_t len)
         ssize_t w = write(fd, buf + done, len - done);
         if (w < 0) {
             if (errno == EINTR) continue;
+            /* EAGAIN = 对端不读。放弃这一条响应，而不是为它等 —— 等就是
+             * 让一个不肯读的客户端决定 init 什么时候继续干活。 */
             return;
         }
         done += (size_t)w;
@@ -274,8 +276,16 @@ static service_t *svc_by_out_fd(service_t *svcs, int n, int fd)
 static void ctl_serve(int cfd, svcmgr_t *m, uint64_t now, svcmgr_exit_t *exit_req)
 {
     char req[256];
-    ssize_t r = read(cfd, req, sizeof req - 1);
-    if (r <= 0) return;
+    ssize_t r;
+    do { r = read(cfd, req, sizeof req - 1); } while (r < 0 && errno == EINTR);
+    if (r <= 0) {
+        /* 连接是非阻塞的，EAGAIN 的意思是"连上了，但一个字都还没发"。
+         * 以前这里用的是阻塞 fd：一个只 connect、不说话的对端能把主循环
+         * 永久挂在这条 read 上 —— 单线程一停，SIGCHLD、定时器、reconcile
+         * 全停，整个 init 冻结。控制协议是一问一答的单行请求，一次 write
+         * 就能到齐，所以"没读到"就是"这个对端不值得等"。 */
+        return;
+    }
     req[r] = '\0';
 
     char out[4096];
@@ -508,7 +518,12 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
 
         for (int i = 0; i < k; i++) {
             if (lfd >= 0 && outs[i].data.fd == lfd) {
-                int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+                /* 两个标志都在 accept 处当场兑现：
+                 * CLOEXEC —— 服务不能继承控制连接，否则断开后 epoll 里
+                 *   留下一条永远 HUP 的死注册；
+                 * NONBLOCK —— 一端连上却不发数据，阻塞 read 会把整个 init
+                 *   挂在那儿。这不是理论风险，是本地任意同用户进程都能做的事。 */
+                int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
                 if (c >= 0) {
                     ctl_serve(c, m, now, &exit_req);
                     close(c);

@@ -213,7 +213,12 @@ smooth-recovery 的服务不算重启（dinit 明确这一点），所以这一�
 `pid-file` 解决的是 `bgprocess` 的一个死角：两次 `setsid` 的 daemon 彻底脱离了
 进程组，组探测什么都看不到，服务会被判成"已经停了"而它其实还在跑。配了
 `pid-file` 之后，主进程退出时会读一次文件、`kill(pid,0)` 验活，验到才算服务还在。
-pid 会被系统复用，所以只信文件内容不算数 —— 每次都要验。
+
+**这条限制要写明白**：`kill(pid,0)` 验的是"这个号上有个进程"，不是"还是原来那个
+进程"。daemon 死了、号被无关进程复用，hinit 会认为它还活着，于是永不重启。
+彻底的解法是把 pid 和它的 starttime（`/proc/<pid>/stat` 第 22 字段）绑成一个身份，
+每次比对；代价是每次探测多读一次 proc，且要处理"僵尸照样回答"这类边界。
+dinit 也只做 `kill(0)`，这里先对齐它，把缺口记在明处而不是装作没有。
 
 `socket-listen` 让客户端在服务准备好 `accept` 之前就能连上：init 先把 socket
 `bind`+`listen` 好，再把 fd 以 **fd 3** 交给服务进程，同时设 `LISTEN_FDS=1`、
@@ -316,6 +321,11 @@ hinitctl halt
 {"cmd":"start","name":"web"}
 {"cmd":"shutdown","action":"reboot"}
 ```
+
+连接在 `accept4` 时就要两个保证，少一个都出过事故：
+
+- `SOCK_CLOEXEC` —— 服务不能继承控制连接，否则客户端断开后 epoll 里会留一条永远 HUP 的死注册。
+- `SOCK_NONBLOCK` —— 这里曾经是阻塞 fd：**一个只 `connect`、不发一个字节的对端，能把整个 init 冻在 `read()` 上**。单线程一停，SIGCHLD、定时器、reconcile 全停。实测过：修复前一条静默连接让后续 `hinitctl status` 卡住超过 3 秒（实际是无限），修复后 8 ms 返回。本地任意同用户进程都能做到这件事，所以它不是理论风险。
 
 ## 状态
 
