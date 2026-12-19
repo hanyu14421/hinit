@@ -256,6 +256,20 @@ static void test_edge_api(void)
         }
     }
 
+    /* 非法转换必须留痕。S_UP 下没有 W_START 这条边，而调用点大量写成
+     * (void)state_go(...)，返回值被丢掉 —— 如果 state_go 自己也不记，
+     * NDEBUG 之后就完全静默了。这里同时验三件事：拒绝、状态没动、计数 +1。 */
+    {
+        const unsigned before = state_violations();
+        state_t st = S_UP;
+        checks++;
+        if (state_go(&st, W_START) != -EPERM) { printf("FAIL  S_UP+W_START 应 -EPERM\n"); fails++; }
+        checks++;
+        if (st != S_UP) { printf("FAIL  非法转换不得改状态\n"); fails++; }
+        checks++;
+        if (state_violations() != before + 1) { printf("FAIL  非法转换未计数\n"); fails++; }
+    }
+
     why_t w; state_t f, t;
     checks++;
     if (state_edge(-1, &w, &f, &t) != -ERANGE) { printf("FAIL  edge(-1) 应 -ERANGE\n"); fails++; }

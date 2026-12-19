@@ -110,6 +110,25 @@ state_t state_next(state_t from, why_t why)
     return S_SAME;
 }
 
+/* 非法转换的次数。不是给用户看的指标，是给排查用的证据：正常情况下它
+ * 永远是 0，一旦非 0，就说明状态机被一个不该存在的转换推过。 */
+static unsigned g_violations;
+static state_t   g_last_from;
+static why_t     g_last_why;
+/* 0 = 不打印。测试默认关：穷举用例会合法地走到这里 60+ 次，
+ * 打印会把测试输出淹掉。产品在 svcmgr_run 里打开。 */
+static int g_report;
+
+void state_report(int on) { g_report = on; }
+
+unsigned state_violations(void) { return g_violations; }
+
+void state_last_violation(state_t *from, why_t *why)
+{
+    if (from) *from = g_last_from;
+    if (why)  *why  = g_last_why;
+}
+
 int state_go(state_t *cur, why_t why)
 {
     assert(cur != NULL);
@@ -117,8 +136,26 @@ int state_go(state_t *cur, why_t why)
     const state_t to   = state_next(from, why);
 
     if (to == S_SAME) {
-        /* debug: 立刻炸，把"哪个态、什么理由"打出来，而不是只留一个 -EPERM。
-         * release: 仍然拒 —— 不靠 NDEBUG 删掉这层保护。 */
+        /* 非法转换。以前这里只有 debug 的 assert 加一句 -EPERM，而调用点
+         * 多数写的是 (void)state_go(...) —— 一旦 NDEBUG，这条路径就彻底
+         * 静默：状态没动，没人知道发生过什么。PID 1 里静默比崩更坏，崩了
+         * 至少看得见。
+         *
+         * 所以先记账再返回：计数 + 一行 stderr。不主动 abort —— 让 init
+         * 因为一个记账 bug 自杀，比记错一笔严重得多。 */
+        g_violations++;
+        g_last_from = from;
+        g_last_why  = why;
+        /* 先留证据再炸。assert 自己只会打一句断言文本加源文件行号 ——
+         * 崩了之后没人能从 "transition has no meaning" 反推出是哪个态、
+         * 哪条理由。PID 1 崩一次就是一次 panic，证据只有这一次机会。
+         *
+         * 产品的 assert 不会被 NDEBUG 删掉（meson.build 对 hinit 钉了
+         * b_ndebug=false），所以这里不需要"release 下改走返回值"的分支：
+         * 非法转换在产品里必然 abort，-EPERM 只对测试可见。 */
+        if (g_report)
+            fprintf(stderr, "hinit: 非法转换 %s --%s--> ?（表里没有这条边）\n",
+                    state_name(from), why_name(why));
         assert(!"transition has no meaning in this state");
         return -EPERM;
     }

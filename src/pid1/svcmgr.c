@@ -384,6 +384,10 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     if (!m || !m->svcs || m->n <= 0)
         return SVCMGR_ERROR;
 
+    /* 从这里开始，状态机的非法转换要留一行证据再炸。
+     * 测试里不开：穷举用例会合法地走到那条路径上很多次。 */
+    state_report(1);
+
     for (int i = 0; i < m->n; i++) {
         svc_prepare(&m->svcs[i]);
         /* 激活 socket 在这里建：早于第一个服务启动，晚于配置解析。

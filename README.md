@@ -318,6 +318,15 @@ hinitctl halt
 
 五个状态：`down` `starting` `up` `stopping` `failed`。每个状态都带一个"为什么在这儿"的理由，`hinitctl table` 能打出来。
 
+状态转移只有一张表，表外的转换一律 `abort` —— 不是 `return -EPERM` 了事。理由很直接：状态机走了一条不存在的边，说明代码有 bug，而 PID 1 带着这个 bug 继续跑，坏的是整台机器的服务视图。崩之前会先打一行带 `态`/`理由` 的日志，因为 assert 自己只说"断言失败"，不说哪一对：
+
+```
+hinit: 非法转换 up --start--> ?（表里没有这条边）
+hinit: ../src/core/state.c:159: state_go: Assertion `!"transition has no meaning..."' failed.
+```
+
+产品的 assert 不会被 `NDEBUG` 删掉 —— `meson.build` 给 `hinit` 钉了 `b_ndebug=false`，release 构建里断言照旧生效。所以"release 静默吞掉"这个常见隐患在这里不成立。
+
 停机优先级：`stop` 显式停止永不产生 `failed`，所以重启策略不会把它当成崩溃又拉起来。
 
 ## 和 dinit 的关系

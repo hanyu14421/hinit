@@ -75,6 +75,16 @@ state_t state_next(state_t from, why_t why);
  * 就等于把表降级成建议 —— 谁都可以绕过它，而绕过的那行代码不会报错。 */
 int state_go(state_t *cur, why_t why);
 
+/* 非法转换时是否往 stderr 打一行（带 态/理由）。默认关，产品打开。 */
+void state_report(int on);
+
+/* 非法转换累计次数。正常为 0；非 0 说明有代码在走表外的转换。 */
+unsigned state_violations(void);
+
+/* 最近一次非法转换的 (态, 理由)。用来让日志说清楚是哪一对出的问题 ——
+ * 只报一个数字，排查时还要自己猜。 */
+void state_last_violation(state_t *from, why_t *why);
+
 /* 内省：把转移表本身暴露出来。只有 `hinitctl table` 和测试用。
  * 表不该是作者的黑箱 —— 服务卡住时，先确认你脑里的表和进程里的是同一张。 */
 int  state_edge_count(void);
