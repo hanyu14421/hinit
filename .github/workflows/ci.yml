@@ -297,12 +297,15 @@ jobs:
                    "$root/tmp" "$root/run" "$root/etc/hinit.d"
           cp build/hinit-static "$root/hinit"
           cp build/hinitctl-static "$root/hinitctl"
+          cp /bin/busybox "$root/bin/busybox"
           for x in sh sleep echo cat grep mount mkdir mknod; do
             ln -sf /bin/busybox "$root/bin/$x"
           done
           printf 'type = process\ncommand = /bin/sh -c "pwd; sleep 60"\nworking-dir = /tmp\n' \
             > "$root/etc/hinit.d/demo.conf"
-          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\nexec /hinit\n' \
+          # hinit 不会因为"服务都退了"自动关机，所以给它发 SIGTERM —— 这正是
+          # 关机键/容器 stop 走的那条路：停全部服务、sync、poweroff。
+          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\n(sleep 5; kill -TERM 1) &\nexec /hinit\n' \
             > "$root/init"
           chmod +x "$root/init"
           ( cd "$root" && find . | cpio -o -H newc --quiet | gzip -9 ) > initramfs.cpio.gz
