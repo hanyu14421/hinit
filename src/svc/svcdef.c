@@ -133,6 +133,7 @@ void svc_prepare(service_t *s)
     s->quota_warned     = 0;
     s->cg_warned        = 0;
     s->pgid             = 0;
+    s->daemon_pid       = 0;
     s->start_deadline_ms = 0;
     s->out_owner_pid    = 0;
     s->out_r            = -1;
@@ -406,6 +407,8 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     /* 身份与限额也是配置，默认值必须写在这里而不是 svc_prepare ——
      * svcmgr_run 启动时会对每个服务调一次 prepare，写那边就等于
      * 把刚读进来的 run-as 悄悄清成"没配"。 */
+    s->pid_file         = NULL;
+    s->chain_to         = NULL;
     s->run_uid          = (uid_t)-1;
     s->run_gid          = (gid_t)-1;
     s->nice             = INT_MIN;
@@ -600,6 +603,28 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             memcpy(cfg->workdir[idx], v, strlen(v) + 1);
             s->working_dir = cfg->workdir[idx];
+
+        } else if (!strcmp(k, "pid-file")) {
+            if (strlen(v) >= CFG_MAX_ARG_LEN) {
+                perr(err, errlen, fname, lineno, "pid-file 太长");
+                return -EINVAL;
+            }
+            memcpy(cfg->pidfile[idx], v, strlen(v) + 1);
+            s->pid_file = cfg->pidfile[idx];
+
+        } else if (!strcmp(k, "chain-to")) {
+            /* 全局只有一条：关机是整台机器的事，不是某个服务的事。
+             * 写两处就报错，不然"到底 exec 哪个"要靠遍历顺序决定 —— 那是运气。 */
+            if (cfg->chainto[0] != '\0') {
+                perr(err, errlen, fname, lineno, "chain-to 只能有一个，已经在别处配置过");
+                return -EINVAL;
+            }
+            if (strlen(v) >= CFG_MAX_ARG_LEN) {
+                perr(err, errlen, fname, lineno, "chain-to 太长");
+                return -EINVAL;
+            }
+            memcpy(cfg->chainto, v, strlen(v) + 1);
+            s->chain_to = cfg->chainto;
 
         } else if (!strcmp(k, "term-signal")) {
             /* 名字而不是编号：SIGTERM 和 15 都能写，但 SIGRTMIN+3 这类

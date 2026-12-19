@@ -194,6 +194,18 @@ typedef struct service {
     const char *working_dir;    /* NULL = 继承（通常就是 /） */
     int         term_sig;       /* 停止信号，默认 SIGTERM；0 = 未设 */
 
+    /* daemon 自己写的 pid 文件。
+     * bgprocess 的主进程退出后，组探测是唯一的判活手段 —— 但两次 setsid
+     * 的 daemon 早就脱离进程组了，组里空空如也，服务会被判成"已经停了"
+     * 而实际上还在跑。pid 文件是这条路上唯一的证据。
+     * 只在组探测失败时才读：读文件比 kill(0) 贵，多数服务用不上。 */
+    const char *pid_file;
+
+    /* 关机最后一步交给谁。dinit 的同名选项：用来做 soft-reboot / kexec，
+     * 或者把控制权交给下一个 init。只有 PID 1 模式下有意义 ——
+     * 用户实例里 base 都没有，更谈不上"交给下一个"。 */
+    const char *chain_to;
+
     /* ---- 身份与限额 ----
      * 全在 exec 之前落进子进程，由 prim 的 child_limits() 统一执行。
      *
@@ -222,6 +234,10 @@ typedef struct service {
      * 局限写清楚：孙辈如果自己 setsid() 就逃出这个组，杀不到 ——
      * 这正是 cgroup 比进程组强的地方，也是降级必须留痕的原因。 */
     pid_t       pgid;
+    /* 从 pid-file 读出来的真身。0 = 没有 pid-file 或还没读过。
+     * 停止时要清 —— 不清的话下次启动会拿着一个已经死掉的旧 pid 去判活，
+     * 而那个 pid 可能已经被系统分配给别的进程了。 */
+    pid_t       daemon_pid;
 
     /* ---- 停止宽限期 ----
      * 不理 SIGTERM 的服务否则会永远停在 STOPPING，而且 start 也救不回来
@@ -271,6 +287,8 @@ typedef struct {
     char  depstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
     char  envstr[CFG_MAX_SERVICES][CFG_MAX_ENV][CFG_MAX_ARG_LEN];
     char  workdir[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
+    char  pidfile[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
+    char  chainto[CFG_MAX_ARG_LEN];
     char  befstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
     char *envp  [CFG_MAX_SERVICES][CFG_MAX_ENV + 4];   /* 默认 3 + 配置 8 + NULL */
 

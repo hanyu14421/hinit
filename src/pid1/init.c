@@ -176,6 +176,20 @@ int init_main(void)
     int how = RB_POWER_OFF;
     if (r == SVCMGR_REBOOT)        how = RB_AUTOBOOT;
     else if (r == SVCMGR_HALT)     how = RB_HALT_SYSTEM;
+
+    /* chain-to：关机最后一步不重启，交给另一个程序。
+     * 只有服务都停干净了才 exec —— 半停机状态下 exec 下一个 init，
+     * 等于把一堆还活着的进程连同一个新系统混在一起，没人收拾得了。 */
+    if (have_cfg && cfg.chainto[0] != '\0') {
+        const char *chain = cfg.chainto;
+        fprintf(stderr, "[init] chain-to: %s\n", chain);
+        /* 参数表只有程序自己：链过去的程序不该继承我们的参数，
+         * 它有自己的。argv[0] 用配置里写的那条路径，和 shell 的 $0 一致。 */
+        char *argv[2] = { cfg.chainto, NULL };
+        execv(chain, argv);
+        fprintf(stderr, "[init] chain-to 失败：%s\n", strerror(errno));
+    }
+
     boot_late(how);
     UNREACHABLE();                     /* boot_late 不返回 */
 }

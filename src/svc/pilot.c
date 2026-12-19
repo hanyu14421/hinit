@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -194,10 +195,36 @@ int pilot_start(service_t *s, uint64_t now)
  * "停干净了"到底是哪一种干净。
  * 子进程在 prim_spawn 里 setsid()，所以 pgid == pid。 */
 
+/* 读 pid-file 拿真身。返回 0 表示拿到了活着的 pid，负 = 没有或已死。
+ *
+ * 只在组探测失败后调用：两次 setsid 的 daemon 会彻底脱离进程组，
+ * 组里查不到任何东西，但它自己写的 pid 文件还在。
+ * pid 会被系统复用，所以读到的 pid 必须立刻 kill(pid, 0) 验一次 ——
+ * 只信文件内容不验证，等于把"pid 被别的进程复用"当成"服务还活着"。 */
+static int pilot_read_pidfile(service_t *s)
+{
+    if (!s->pid_file) return -ENOENT;
+
+    char buf[32];
+    const int n = prim_read_file(s->pid_file, buf, sizeof buf);
+    if (n <= 0) return -ENOENT;
+
+    char *end = NULL;
+    const long p = strtol(buf, &end, 10);
+    if (end == buf || p <= 0 || p > 0x7fffffffL) return -EINVAL;
+
+    if (kill((pid_t)p, 0) < 0) return -ESRCH;
+    s->daemon_pid = (pid_t)p;
+    return 0;
+}
+
 int pilot_alive_in(const service_t *s)
 {
     if (s->cg_ok) return cgroup_count(s->cg_path) > 0;
     if (s->pgid > 0 && kill(-s->pgid, 0) == 0) return 1;
+    /* daemon_pid 是上一轮探测从 pid-file 读到的，已经验过活着。
+     * 这里再验一次，因为它可能在这期间死了 —— 而死掉的 pid 不该算"还在"。 */
+    if (s->daemon_pid > 0 && kill(s->daemon_pid, 0) == 0) return 1;
     return 0;
 }
 
@@ -205,6 +232,7 @@ void pilot_kill_hard(service_t *s)
 {
     if (s->cg_ok) (void)cgroup_kill(s->cg_path);
     else if (s->pgid > 0) (void)kill(-s->pgid, SIGKILL);
+    if (s->daemon_pid > 0) (void)kill(s->daemon_pid, SIGKILL);
 }
 
 /* 主进程结束 = 这个服务的进程组到此为止。
@@ -272,6 +300,14 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         svc_log(s, "main exited, group alive (bgprocess)");
         return;
     }
+    /* 组里没人了，但配了 pid-file 就再确认一次：daemon 可能 setsid 过两次，
+     * 彻底脱离了这个进程组。读文件失败（没写、写坏、pid 已死）就当它真结束了。 */
+    if (s->cur == S_UP && s->type == ST_BGPROCESS && s->pid_file &&
+        pilot_read_pidfile(s) == 0) {
+        s->probe_ms = now + PILOT_PROBE_MS;
+        svc_log(s, "main exited, pid-file says %d alive", (int)s->daemon_pid);
+        return;
+    }
 
     /* 不在停止流程里时才立刻清；停止流程有自己的宽限期，不能在这里抢跑。 */
     if (s->cur != S_STOPPING)
@@ -296,6 +332,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         }
         const stop_cause_t cause = s->stop_cause;
         (void)state_go(&s->cur, W_STOPPED);
+        s->daemon_pid = 0;
         s->stop_deadline_ms = 0;
         /* stop_cause 不清：DOWN 状态下它表示"上次为什么停的"，
          * 下一次 pilot_start 才清。和 dinit 的 stop_reason 一样 ——
@@ -321,6 +358,11 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
  * 两条路都要走它：正常收到 SIGCHLD，和 bgprocess 发现组空了。 */
 static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
 {
+    /* 服务到这里就是真的结束了：daemon_pid 必须清掉。
+     * 不清的话下次启动会拿着旧 pid 去判活，而那个 pid 可能已经被
+     * 系统分配给一个完全无关的进程 —— 于是"服务没起来"看起来像"还在跑"。 */
+    s->daemon_pid = 0;
+
     int want_restart = (s->restart == RS_ALWAYS) ||
                        (!ok && s->restart == RS_ON_FAIL);
     if (ok && s->type == ST_ONESHOT)
@@ -455,8 +497,16 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
     /* 主进程已经走了，只剩 bgprocess 组里的孙子。它们是这个服务的一部分，
      * 停止请求当然要发到整个组（prim_kill 只杀单进程）。 */
     if (s->pgid > 0) {
-        if (kill(-s->pgid, tsig) == 0 || errno == ESRCH) return 0;
-        return -errno;
+        if (kill(-s->pgid, tsig) == 0) return 0;
+        /* ESRCH = 组里已经没人了。不能就此收工：daemon 可能 setsid 逃出了
+         * 这个组，它还在跑，只是不在这组里 —— 继续往 pid-file 找。 */
+        if (errno != ESRCH) return -errno;
+    }
+    /* 组也没了，只剩 pid-file 里的真身。 */
+    if (s->daemon_pid > 0) {
+        int r = prim_kill(s->daemon_pid, tsig);
+        if (r == 0 || r == -ESRCH) return 0;
+        return r;
     }
     return 0;
 }

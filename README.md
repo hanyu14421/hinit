@@ -161,9 +161,21 @@ waits-for.d  = app.d
 | `nice` | `-20`..`19`，负值要 `CAP_SYS_NICE` |
 | `oom-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
 | `rlimit-nofile` | `soft[:hard]`，只写一个则两者相同，`unlimited` 表示不限 |
+| `pid-file` | daemon 自己写的 pid 文件，`bgprocess` 用 |
+| `chain-to` | 关机最后一步 exec 谁，全局只能一条 |
 
 `run-as` 只写用户时用它的主组。降权时会清空附加组 —— 只 `setuid` 不清组，
 进程仍留在 root 组里，组可读的文件照样能改。
+
+`pid-file` 解决的是 `bgprocess` 的一个死角：两次 `setsid` 的 daemon 彻底脱离了
+进程组，组探测什么都看不到，服务会被判成"已经停了"而它其实还在跑。配了
+`pid-file` 之后，主进程退出时会读一次文件、`kill(pid,0)` 验活，验到才算服务还在。
+pid 会被系统复用，所以只信文件内容不算数 —— 每次都要验。
+
+`chain-to` 是关机最后一步：服务停干净、`svcmgr` 返回之后，`execv` 配置的那条路径，
+不再 `reboot(2)`。用来做 soft-reboot、kexec，或者把控制权交给下一个 init。
+exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1，它再失败退出，
+内核直接 panic —— 这是 chain 的固有代价，不是 hinit 能兜的。
 
 身份解析按构建形态分流，启动时日志里有一行 `run-as 后端: nss|file`：
 
@@ -246,7 +258,8 @@ hinitctl halt
 
 服务文件的语法、依赖的四种语义、`.d` 目录、`internal`、`scripted`、`triggered` 都对齐 dinit 0.19+，可以直接搬大部分 dinit 服务描述。
 
-没做的：`socket-listen` 一类的 socket activation、`chain-to`、`inittab` 兼容、每服务独立日志文件。
+没做的：`socket-listen` 一类的 socket activation、`smooth-recovery`、`inittab` 兼容、
+每服务独立日志文件、依赖类型 `SOFT` / `PREPARED_BY`。
 
 ## 限制
 

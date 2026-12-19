@@ -974,6 +974,27 @@ static void t_more_keys(void)
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
                  "env-file = bad.env\n", err, sizeof err) == -EINVAL);
 
+    /* ---- pid-file / chain-to ---- */
+    OK(cfg_parse(&cfg, 0, "m", "type = bgprocess\ncommand = /bin/true\n"
+                 "pid-file = /run/foo.pid\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].pid_file != NULL);
+    /* 必须指向表缓冲：键字符串在 lexer 的临时区里，出了这句就没了 */
+    OK(cfg.svcs[0].pid_file == cfg.pidfile[0]);
+    OK(strcmp(cfg.svcs[0].pid_file, "/run/foo.pid") == 0);
+
+    /* 设了 pid-file 就必须从 0 开始：拿着上一轮读出来的 daemon_pid
+     * 去判一个新启动的服务，等于把别人的进程当成自己的 */
+    OK(cfg.svcs[0].daemon_pid == 0);
+
+    /* chain-to 是全局唯一的：写两处没有"谁赢"的规则，只能报错 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "chain-to = /sbin/next\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].chain_to != NULL);
+    OK(strcmp(cfg.chainto, "/sbin/next") == 0);
+    /* 同一条配置里写两次 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "chain-to = /sbin/a\nchain-to = /sbin/b\n", err, sizeof err) == -EINVAL);
+
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
     if (system(cmd) != 0) printf("SKIP  清理失败\n");
