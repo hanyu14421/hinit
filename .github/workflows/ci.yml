@@ -61,7 +61,7 @@ jobs:
           fi
 
       - name: run-as backend must be nss on glibc/dynamic
-        if: matrix.cc == 'gcc' && matrix.buildtype == debug
+        if: matrix.cc == 'gcc' && matrix.buildtype == 'debug'
         run: |
           mkdir -p /tmp/u/run /tmp/u/cfg
           printf 'type = oneshot\ncommand = /bin/true\n' > /tmp/u/cfg/a.conf
