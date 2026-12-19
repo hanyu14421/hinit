@@ -80,6 +80,8 @@ int user_main(void)
     /* cgroup：只有"自己所在的 cgroup"可写才算数。
      * 读 /proc/self/cgroup 拿路径，rebase 到 /sys/fs/cgroup 下面。 */
     static char cgbase[512];
+    fprintf(stderr, "[hinit] run-as 后端: %s\n", svc_id_backend());
+
     if (!getenv("HINIT_NO_CGROUP") && cgroup_base_from_self(cgbase, sizeof cgbase) == 0) {
         if (cgroup_set_base(cgbase) == 0)
             fprintf(stderr, "[hinit] cgroup 根: %s\n", cgbase);

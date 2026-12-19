@@ -232,6 +232,7 @@ typedef struct service {
     stop_cause_t stop_cause;          /* 为什么在停（升级是"怎么停的"，不是新原因） */
 } service_t;
 
+const char *svc_id_backend(void);   /* "nss" 或 "file"，glibc 动态构建才有 NSS */
 void       svc_prepare(service_t *s);
 service_t *svc_find(service_t *svcs, int n, pid_t pid);
 service_t *svc_find_by_name(service_t *svcs, int n, const char *name);

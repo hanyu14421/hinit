@@ -145,6 +145,7 @@ int init_main(void)
             n    = cfg.n;
             have_cfg = 1;
             fprintf(stderr, "[init] loaded %d services from %s\n", n, cdir);
+            fprintf(stderr, "[init] run-as 后端: %s\n", svc_id_backend());
         } else {
             fprintf(stderr, "[init] warn: %s 存在但没有服务\n", cdir);
         }

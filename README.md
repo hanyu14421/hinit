@@ -157,7 +157,7 @@ waits-for.d  = app.d
 
 | 键 | 说明 |
 |---|---|
-| `run-as` | `user[:group]`，名字或数字，只读 `/etc/passwd` 和 `/etc/group`，不走 NSS |
+| `run-as` | `user[:group]`，名字或数字；解析后端见下表 |
 | `nice` | `-20`..`19`，负值要 `CAP_SYS_NICE` |
 | `oom-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
 | `rlimit-nofile` | `soft[:hard]`，只写一个则两者相同，`unlimited` 表示不限 |
@@ -165,9 +165,14 @@ waits-for.d  = app.d
 `run-as` 只写用户时用它的主组。降权时会清空附加组 —— 只 `setuid` 不清组，
 进程仍留在 root 组里，组可读的文件照样能改。
 
-不走 NSS 是有意的：静态链接的二进制靠运行时 `dlopen` 加载 NSS 模块，
-initramfs 里没有那些 `.so`，静态 PID 1 的 `run-as` 就会失败。代价是只认本地文件，
-LDAP / sssd 里的用户查不到。
+身份解析按构建形态分流，启动时日志里有一行 `run-as 后端: nss|file`：
+
+| 构建 | 后端 | 原因 |
+|---|---|---|
+| glibc + 动态 | NSS（`getpwnam_r`），查不到回落本地文件 | 装机后 LDAP / sssd / winbind 的用户真可能要 `run-as`；动态构建的运行期环境完整 |
+| 静态 / musl | 只读 `/etc/passwd`、`/etc/group` | 静态 glibc 的 NSS 靠运行时 `dlopen` 模块，initramfs 里没有那些 `.so`；musl 本来就没有 NSS |
+
+两条路径的对外行为一致：数字 uid 直接接受、找不到就报错、只写用户时取主组。
 
 ```conf
 run-as = nobody

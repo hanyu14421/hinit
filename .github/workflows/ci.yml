@@ -60,6 +60,16 @@ jobs:
             exit 1
           fi
 
+      - name: run-as backend must be nss on glibc/dynamic
+        if: matrix.cc == 'gcc' && matrix.buildtype == debug
+        run: |
+          mkdir -p /tmp/u/run /tmp/u/cfg
+          printf 'type = oneshot\ncommand = /bin/true\n' > /tmp/u/cfg/a.conf
+          HINIT_DIR=/tmp/u/cfg XDG_RUNTIME_DIR=/tmp/u/run \
+            timeout 8 ./build/hinit --user > backend.log 2>&1 || true
+          cat backend.log
+          grep -q "run-as 后端: nss" backend.log
+
       - name: Test
         run: meson test -C build --print-errorlogs 2>&1 | tee evidence/test.log
 
@@ -323,6 +333,7 @@ jobs:
             -append "console=ttyS0 panic=-1 quiet" -nographic -no-reboot \
             -m 512 -smp 1 -nic none 2>&1 | tee boot.log || true
           grep -q "loaded 1 services" boot.log
+          grep -q "run-as 后端: file" boot.log   # 静态构建不该把 NSS 编进去
           grep -qE "Power down|shutting down" boot.log
 
       - name: Keep boot log

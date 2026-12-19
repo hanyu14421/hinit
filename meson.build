@@ -32,6 +32,15 @@ endif
 add_project_arguments(_c_std_arg, language: 'c')
 message('C 标准: ' + _c_std_arg)
 
+# run-as 的身份解析后端按构建形态分流：
+#   glibc + 动态 —— 走 NSS（能查 LDAP/sssd 用户），查不到再回落本地文件
+#   静态 / musl —— 只读 /etc/passwd、/etc/group
+# 静态 glibc 的 NSS 要运行时 dlopen 模块，initramfs 里没有，链接期还会警告，
+# 所以定义只挂在动态 target 上，不进 add_project_arguments。
+have_glibc = cc.has_header_symbol('features.h', '__GLIBC__')
+message('libc: ' + (have_glibc ? 'glibc' : '非 glibc（musl 等）'))
+nss_args = have_glibc ? ['-DHINIT_USE_NSS=1'] : []
+
 add_project_arguments('-D_GNU_SOURCE', language: 'c')
 
 
@@ -60,6 +69,7 @@ core_src = files(
 hinit = executable('hinit',
   core_src, 'src/pid1/main.c',
   include_directories: inc,
+  c_args: nss_args,
   override_options: ['b_ndebug=false'],
   install: true)
 
@@ -99,9 +109,12 @@ test_assert = executable('test_assert',
   include_directories: inc,
   override_options: ['b_ndebug=false'])      # 强制 assert：验证非法转移会 abort
 
+# 测试也挂 nss_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
+# 而不是只测了回落路径。两者行为必须一致，测试要在两条路上都成立。
 test_config = executable('test_config',
   'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c',
   include_directories: inc,
+  c_args: nss_args,
   override_options: ['b_ndebug=true'])
 
 test('state', test_state, suite: 'unit')
@@ -110,6 +123,7 @@ test('config', test_config, suite: 'unit')
 test_syntax = executable('test_syntax',
   'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c',
   include_directories: inc,
+  c_args: nss_args,
   override_options: ['b_ndebug=true'])
 test('syntax', test_syntax, suite: 'unit')
 

@@ -43,10 +43,14 @@ static int child_limits(const spawn_opts_t *o)
     /* 降权放最后一步，上面几项都要特权，降完就再也改不回来。
      * 清附加组不能省：只 setuid 的话，进程还留在 root 的组里，
      * 组可读的配置文件照样能改 —— 降权降了个寂寞。 */
-    if (o->gid != (gid_t)-1) {
+    if (o->uid != (uid_t)-1 || o->gid != (gid_t)-1) {
+        /* 只要动了身份就清附加组，哪怕只给了 uid 没给 gid。
+         * 只 setuid 不清组，进程还留在 root 的附加组里，
+         * 组可读的文件照样能改 —— 这叫半降权，比不降更危险，
+         * 因为配置上看起来已经降了。 */
         if (setgroups(0, NULL) < 0) return errno;
-        if (setgid(o->gid) < 0) return errno;
     }
+    if (o->gid != (gid_t)-1 && setgid(o->gid) < 0) return errno;
     if (o->uid != (uid_t)-1 && setuid(o->uid) < 0) return errno;
     return 0;
 }

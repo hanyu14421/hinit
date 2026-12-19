@@ -56,6 +56,14 @@ jobs:
             echo "static: no PT_INTERP"
             echo "::endgroup::"
 
+            # musl 没有 NSS 动态模块，run-as 必须走本地文件解析
+            mkdir -p /tmp/u/run /tmp/u/cfg
+            printf 'type = oneshot\ncommand = /bin/true\n' > /tmp/u/cfg/a.conf
+            HINIT_DIR=/tmp/u/cfg XDG_RUNTIME_DIR=/tmp/u/run \
+              timeout 8 ./bdir/debug/hinit --user > backend.log 2>&1 || true
+            cat backend.log
+            grep -q "run-as 后端: file" backend.log
+
             ./checks/checks.sh .
             ./checks/layers.sh src
           ' 2>&1 | tee evidence/chimera.log
