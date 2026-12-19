@@ -4,13 +4,13 @@ Linux 服务管理器。纯 C，无第三方依赖，既能当 PID 1，也能在
 
 设计上不用 Job 模型，用**期望状态 + 协调循环**：每个服务只有"要它起来"或"要它停"两种期望，循环每轮看一次实际状态，把差距补上。
 
-- 目标：`c2x`（C23）可编时用 C23，否则退到 C17；两套都要能过
+- C 标准：构建时问编译器，能编 C23 就用 C23，否则退到 `c2x`、再退到 C17
 - 平台：Linux only
 - 依赖：libc
 
 ## 编译
 
-需要 meson（>= 0.60）和 ninja。
+需要 meson（>= 1.1）和 ninja，gcc 或 clang 均可。
 
 ```sh
 meson setup build
@@ -23,16 +23,22 @@ ninja -C build
 meson setup build -Dstatic_binary=false
 ```
 
-指定 C 标准（默认 `c2x`）：
+C 标准由构建脚本探测：从 `-std=c23` 试到 `-std=c17`，编译器认哪个用哪个。
+gcc 11 只认 `c2x`，gcc 13+ 和 clang 16+ 认 `c23`，所以不写死。
+
+要验低标准兼容性，显式指定：
 
 ```sh
-meson setup build -Dc_std=c17
+meson setup build -Dstd=c17
 ```
 
-跑测试：
+可选值：`auto`（默认）`c23` `c2x` `c17`。
+
+跑测试和源码判据：
 
 ```sh
 meson test -C build
+ninja -C build check
 ```
 
 ## 启动
