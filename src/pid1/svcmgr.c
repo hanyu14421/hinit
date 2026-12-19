@@ -302,6 +302,19 @@ typedef struct {
 
 static ctl_conn_t g_conns[CTL_MAXCONN];
 
+/* 必须显式初始化成 -1。BSS 清零给出的是 fd == 0，而"空槽"的判据是 fd < 0 ——
+ * 少了这一句，ctl_slot_free 永远找不到槽，而 ctl_expire 会把 8 个 fd=0 的槽
+ * 当成超时连接，对每个槽 close(0) 一次：init 的 stdin 就这么被关了，
+ * 表能分配完全是靠那个副作用。一个 init 不该靠"误删"来完成初始化。 */
+static void ctl_init(void)
+{
+    for (int i = 0; i < CTL_MAXCONN; i++) {
+        g_conns[i].fd       = -1;
+        g_conns[i].got      = 0;
+        g_conns[i].deadline = 0;
+    }
+}
+
 static ctl_conn_t *ctl_slot(int fd)
 {
     for (int i = 0; i < CTL_MAXCONN; i++)
@@ -472,6 +485,7 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     /* 从这里开始，状态机的非法转换要留一行证据再炸。
      * 测试里不开：穷举用例会合法地走到那条路径上很多次。 */
     state_report(1);
+    ctl_init();
 
     for (int i = 0; i < m->n; i++) {
         svc_prepare(&m->svcs[i]);
@@ -519,6 +533,10 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     const char *ldir  = m->log_dir  ? m->log_dir  : HINIT_LOG_DIR;
     const char *lpath = m->log_path ? m->log_path : HINIT_LOG_PATH;
     const char *spath = m->sock_path ? m->sock_path : HINIT_CTL_PATH;
+    /* 服务端也认 HINIT_SOCK：hinitctl 一直认（不改它连不上别的实例），
+     * 服务端不认就变成两边不对称，而且集成测试没法把控制面放到临时目录。 */
+    const char *env_sock = getenv("HINIT_SOCK");
+    if (!m->sock_path && env_sock && *env_sock) spath = env_sock;
 
     if (mkdir(ldir, 0700) < 0 && errno != EEXIST)
         fprintf(stderr, "[svcmgr] 无法创建 %s: %s\n", ldir, strerror(errno));

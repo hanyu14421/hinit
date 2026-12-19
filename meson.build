@@ -145,6 +145,16 @@ test('control', test_control, suite: 'unit')
 
 test('assert', test_assert, suite: 'unit')
 
+# ---- 集成：走真的 svcmgr_run()，单测 control.c 抓不到全局状态 ----
+py3 = find_program('python3', required: false)
+if py3.found()
+  test('integration-control', py3,
+    args: [files('tests/integration/control.py'), hinit, hinitctl],
+    depends: [hinit, hinitctl],
+    timeout: 120,
+    suite: 'integration')
+endif
+
 # ---- 判据：源码目录跑，不是构建目录 ----
 run_target('check',
   command: [find_program('sh'), '-c',

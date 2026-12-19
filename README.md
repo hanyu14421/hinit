@@ -348,6 +348,12 @@ hinitctl halt
 这个 deadline 也算进 `epoll_wait` 的超时里 —— 不算进去的话，没有别的事件时根本没人来
 回收它（半条请求实测 2.00 秒被关）。
 
+连接表的空槽判据是 `fd < 0`，所以启动时必须显式把它初始化成 `-1`。这里踩过一次：
+`static` 数组由 BSS 清零给出的是 `fd == 0`，于是没有空槽可分配，而超时清理会把 8 个
+`fd == 0` 的槽当成"过期连接"逐个 `close(0)` —— **init 的 stdin 就这么没了**，表能正常
+分配完全是靠这个误删的副作用。现在 `ctl_init()` 明写，`tests/integration/control.py`
+第一条断言就是"启动后 fd 0 还在"。
+
 ## 状态
 
 五个状态：`down` `starting` `up` `stopping` `failed`。每个状态都带一个"为什么在这儿"的理由，`hinitctl table` 能打出来。

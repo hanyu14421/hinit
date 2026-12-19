@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""走真实 svcmgr_run() 的控制面集成测试。
+
+为什么需要它：单测 control.c 的 parse/render 是纯函数，抓不到任何全局状态。
+g_conns 那次事故就是活例子 —— 静态数组 BSS 清零给出 fd == 0，而"空槽"判据
+是 fd < 0，于是 ctl_slot_free 永远返回 NULL，表能分配完全是靠 ctl_expire 把
+8 个 fd=0 的槽当成超时连接、顺手 close(0) 的副作用。init 的 stdin 就这么没了。
+只测 control_parse() 的人永远看不见这件事。
+
+覆盖：连续请求、分段请求、静默连接超时、连接表满载，以及 fd 0 是否还在。
+"""
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HINIT, HINITCTL = sys.argv[1], sys.argv[2]
+
+fails = 0
+
+
+def ok(cond, msg):
+    global fails
+    print(("PASS  " if cond else "FAIL  ") + msg)
+    if not cond:
+        fails += 1
+
+
+tmp = tempfile.mkdtemp(prefix="hinit-it-")
+cfg = os.path.join(tmp, "cfg")
+run = os.path.join(tmp, "run")
+os.makedirs(cfg)
+os.makedirs(run)
+with open(os.path.join(cfg, "app.conf"), "w") as f:
+    f.write("type = process\ncommand = /bin/sleep 30\n")
+
+sp = os.path.join(run, "hinit.sock")
+env = dict(os.environ, XDG_RUNTIME_DIR=run, HINIT_DIR=cfg, HINIT_NO_CGROUP="1")
+log = open(os.path.join(tmp, "out.log"), "w+")
+p = subprocess.Popen([HINIT, "--user"], env=env, stdout=log, stderr=log)
+
+for _ in range(200):
+    if os.path.exists(sp):
+        break
+    time.sleep(0.02)
+
+
+def conn(timeout=3.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)      # connect 也要给足时间，别用短超时把 connect 变成非阻塞
+    s.connect(sp)
+    return s
+
+
+def ask(req, wait=3.0):
+    s = conn()
+    s.settimeout(wait)
+    try:
+        s.sendall(req)
+        d = s.recv(4096)
+    except OSError:
+        d = b""
+    s.close()
+    return d
+
+
+# 1) 启动后 fd 0 必须还在。BSS 清零当 -1 用的话，ctl_expire 会把它关掉。
+ok(os.path.exists("/proc/%d/fd/0" % p.pid), "启动后 fd 0 仍在（没被连接表初始化误关）")
+
+# 2) 连续请求
+n_ok = 0
+for _ in range(10):
+    if b'"ok":true' in ask(b'{"cmd":"status"}\n'):
+        n_ok += 1
+ok(n_ok == 10, "连续 10 次 status 全成功（实际 %d）" % n_ok)
+
+# 3) 分段请求：SOCK_STREAM 不保消息边界，一条请求拆两段是合法传输
+s = conn()
+s.settimeout(3)
+s.sendall(b'{"cmd":')
+time.sleep(0.25)
+s.sendall(b'"status"}\n')
+d = s.recv(4096)
+s.close()
+ok(b'"ok":true' in d, "分两段发送的请求能正常应答")
+
+# 4) 静默连接：1.5 秒内不许被关（说明表真的在等），3 秒内必须被关
+s = conn()
+s.sendall(b'{"cmd":"sta')
+s.settimeout(1.5)
+early = False
+try:
+    d = s.recv(10)
+    early = True                    # 提前收到 EOF 或数据都算"没等"
+except socket.timeout:
+    pass
+ok(not early, "半条请求 1.5 秒内没有被提前关掉")
+s.settimeout(3)
+closed = False
+try:
+    d = s.recv(10)
+    closed = (d == b"")
+except OSError:
+    closed = True
+s.close()
+ok(closed, "半条请求在 2 秒超时后被关（没有占着槽不放）")
+
+# 5) 表满：8 个槽占满后第 9 条被丢弃，但进程不许崩
+holders = []
+for _ in range(8):
+    try:
+        h = conn()
+        h.sendall(b"x")     # 发一个字节：服务端才会 accept 并把它放进槽里占住
+        holders.append(h)
+    except OSError:
+        break
+time.sleep(0.3)             # 等 8 个都进表，别让第 9 条挤进还没 accept 的空位
+try:
+    s9 = conn()
+    s9.settimeout(1.5)
+    try:
+        d9 = s9.recv(10)
+    except OSError:
+        d9 = b""
+    s9.close()
+except OSError as e:
+    d9 = None
+    print("      第 9 条连接直接失败: %s" % e)
+ok(d9 == b"", "第 9 条连接被立刻丢弃（表满，不排队也不崩）")
+ok(p.poll() is None, "表满之后 hinit 还活着")
+
+for h in holders:
+    h.close()
+time.sleep(2.3)                     # 等被占的槽过期
+ok(b'"ok":true' in ask(b'{"cmd":"status"}\n'), "槽过期后控制面恢复正常")
+
+# 6) 退出码
+p.terminate()
+try:
+    rc = p.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p.kill()
+    rc = -1
+ok(rc == 0, "SIGTERM 之后干净退出（exit=%s）" % rc)
+
+print("integration/control: %d failed" % fails)
+sys.exit(1 if fails else 0)
