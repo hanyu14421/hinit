@@ -1,4 +1,7 @@
 #include "core/prim.h"
+#include <grp.h>
+#include <limits.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +13,44 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* 子进程里落地身份与限额。返回 0 或 errno（返回原值，不取负 ——
+ * 调用方拿到的是"errno 语义"，不是本项目的 -errno 约定，因为它只在
+ * 子进程内部用，跨过 fork 之后没人关心约定）。 */
+static int child_limits(const spawn_opts_t *o)
+{
+    if (o->nice != SPAWN_INT_UNSET &&
+        setpriority(PRIO_PROCESS, 0, o->nice) < 0)
+        return errno;                       /* 负 nice 要 CAP_SYS_NICE */
+
+    if (o->oom_adj != SPAWN_INT_UNSET) {
+        int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return errno;
+        char b[8];
+        const int n = snprintf(b, sizeof b, "%d", o->oom_adj);
+        const ssize_t w = write(fd, b, (size_t)n);
+        const int e = errno;
+        close(fd);
+        if (w != (ssize_t)n) return e ? e : EIO;
+    }
+
+    if (o->nofile_soft >= 0) {
+        struct rlimit rl;
+        rl.rlim_cur = (rlim_t)o->nofile_soft;
+        rl.rlim_max = (rlim_t)(o->nofile_hard >= 0 ? o->nofile_hard : o->nofile_soft);
+        if (setrlimit(RLIMIT_NOFILE, &rl) < 0) return errno;
+    }
+
+    /* 降权放最后一步，上面几项都要特权，降完就再也改不回来。
+     * 清附加组不能省：只 setuid 的话，进程还留在 root 的组里，
+     * 组可读的配置文件照样能改 —— 降权降了个寂寞。 */
+    if (o->gid != (gid_t)-1) {
+        if (setgroups(0, NULL) < 0) return errno;
+        if (setgid(o->gid) < 0) return errno;
+    }
+    if (o->uid != (uid_t)-1 && setuid(o->uid) < 0) return errno;
+    return 0;
+}
+
 int prim_spawn(char *const argv[], char *const envp[], const char *join_file,
                int out_mode, int *out_rd, pid_t *out_pid)
 {
@@ -19,6 +60,21 @@ int prim_spawn(char *const argv[], char *const envp[], const char *join_file,
 int prim_spawn_at(char *const argv[], char *const envp[], const char *join_file,
                   const char *wd, int out_mode, int *out_rd, pid_t *out_pid)
 {
+    const spawn_opts_t o = {
+        .wd = wd, .join_file = join_file, .out_mode = out_mode,
+        .uid = (uid_t)-1, .gid = (gid_t)-1,
+        .nice = SPAWN_INT_UNSET, .oom_adj = SPAWN_INT_UNSET,
+        .nofile_soft = -1, .nofile_hard = -1,
+    };
+    return prim_spawn_opts(argv, envp, &o, out_rd, out_pid);
+}
+
+int prim_spawn_opts(char *const argv[], char *const envp[],
+                    const spawn_opts_t *o, int *out_rd, pid_t *out_pid)
+{
+    const char *wd        = o->wd;
+    const char *join_file = o->join_file;
+    const int   out_mode  = o->out_mode;
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) < 0)
         return -errno;
@@ -84,6 +140,16 @@ int prim_spawn_at(char *const argv[], char *const envp[], const char *join_file,
                 (void)dup2(dn, STDERR_FILENO);
                 if (dn > STDERR_FILENO) close(dn);
             }
+        }
+
+        /* 身份与限额要在投名状之前：写 cgroup.procs 得是 root，
+         * 降权之后再写就晚了。chdir 放它们后面，用目标身份切目录。
+         * 任何一项设不上都必须让启动失败 —— 半个降权比不降更危险，
+         * 因为配置文件已经声明了 run-as，运维会以为它生效了。 */
+        int le = child_limits(o);
+        if (le) {
+            (void)!write(pfd[1], &le, sizeof le);
+            _exit(127);
         }
 
         /* 投名状：在 exec 之前归属，窗口为零。写失败不阻止启动 ——

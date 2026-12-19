@@ -29,6 +29,34 @@ WUR int prim_spawn(char *const argv[], char *const envp[], const char *join_file
                    int out_mode, int *out_rd, pid_t *out_pid)
     NONNULL(1, 6);
 
+/* 子进程在 exec 之前要落地的属性。全放在一个结构里，而不是继续往
+ * 参数表后面加 —— 七个位置参数已经是"调用点写错也没人看得出来"的边缘。
+ *
+ * 未设的哨兵值：uid/gid 用 (uid_t)-1、(gid_t)-1；nice/oom-adj 用 SPAWN_INT_UNSET；
+ * nofile 用 -1。为什么不用 0 当哨兵：uid 0 是 root，nice 0 是默认值，
+ * 用它们表示"没写"会让"显式要求 root"和"没配"变成同一件事。 */
+#define SPAWN_INT_UNSET INT_MIN
+
+typedef struct {
+    const char *wd;            /* NULL = 继承 */
+    const char *join_file;     /* NULL = 不投名状 */
+    int         out_mode;
+    uid_t       uid;
+    gid_t       gid;
+    int         nice;
+    int         oom_adj;       /* /proc/self/oom_score_adj，-1000..1000 */
+    long        nofile_soft;   /* -1 = 不变 */
+    long        nofile_hard;   /* -1 = 跟 soft 一样 */
+} spawn_opts_t;
+
+/* 顺序在子进程里是有意的：先设要特权的项（nice / oom / rlimit），
+ * 再投名状（写 cgroup.procs 要 root），最后降权、chdir、exec。
+ * 降权之后 chdir —— 工作目录对目标用户不可读这件事，应该在这里失败，
+ * 而不是等服务的第一个相对路径写错地方。 */
+WUR int prim_spawn_opts(char *const argv[], char *const envp[],
+                        const spawn_opts_t *o, int *out_rd, pid_t *out_pid)
+    NONNULL(1, 3, 5);   /* out_rd 可为 NULL：调用方只关心 pid 时就不收管道 */
+
 /* 同上，但 chdir(wd) 之后才 exec（wd 为 NULL 等价于 prim_spawn）。
  * chdir 在子进程里做：失败必须让启动失败，不能悄悄留在继承来的目录 ——
  * 服务的相对路径会指向一个它从没打算用的地方。 */

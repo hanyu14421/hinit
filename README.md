@@ -150,6 +150,32 @@ waits-for.d  = app.d
 
 装包时丢一个空文件进去、卸包时删掉，主配置不用改。目录里指向不存在的服务只警告，不阻止启动；手写的依赖名字写错直接拒绝启动。
 
+**身份与限额**
+
+在 `exec` 之前落进子进程，由内核原语层统一执行。任何一项设不上都会让启动失败 ——
+半个降权比不降更危险，配置里写了 `run-as` 却还在 root 下跑是最糟的结果。
+
+| 键 | 说明 |
+|---|---|
+| `run-as` | `user[:group]`，名字或数字，只读 `/etc/passwd` 和 `/etc/group`，不走 NSS |
+| `nice` | `-20`..`19`，负值要 `CAP_SYS_NICE` |
+| `oom-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
+| `rlimit-nofile` | `soft[:hard]`，只写一个则两者相同，`unlimited` 表示不限 |
+
+`run-as` 只写用户时用它的主组。降权时会清空附加组 —— 只 `setuid` 不清组，
+进程仍留在 root 组里，组可读的文件照样能改。
+
+不走 NSS 是有意的：静态链接的二进制靠运行时 `dlopen` 加载 NSS 模块，
+initramfs 里没有那些 `.so`，静态 PID 1 的 `run-as` 就会失败。代价是只认本地文件，
+LDAP / sssd 里的用户查不到。
+
+```conf
+run-as = nobody
+nice = 5
+oom-adj = -500
+rlimit-nofile = 4096:8192
+```
+
 **资源**
 
 | 键 | 说明 |

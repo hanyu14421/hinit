@@ -193,6 +193,19 @@ typedef struct service {
     /* 配额。0 = 没写这一项（不是"不限"，是"不管"）。 */
     const char *working_dir;    /* NULL = 继承（通常就是 /） */
     int         term_sig;       /* 停止信号，默认 SIGTERM；0 = 未设 */
+
+    /* ---- 身份与限额 ----
+     * 全在 exec 之前落进子进程，由 prim 的 child_limits() 统一执行。
+     *
+     * 用 uid_t/(gid_t)-1 当哨兵，不用 0：uid 0 就是 root，
+     * 拿 0 表示"没配"会让"显式要求 root"和"没写这一行"无法区分，
+     * 而这两件事在审计时的分量完全不同。 */
+    uid_t       run_uid;
+    gid_t       run_gid;
+    int         nice;              /* SPAWN_INT_UNSET = 不设 */
+    int         oom_adj;           /* 同上 */
+    long        nofile_soft;       /* -1 = 不设 */
+    long        nofile_hard;       /* -1 = 跟 soft 一样 */
     unsigned long pids_limit;
     double      cpus;
     /* 配额是否真的生效了：位图，1 = pids, 2 = cpu。

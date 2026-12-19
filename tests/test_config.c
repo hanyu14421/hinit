@@ -4,6 +4,7 @@
 #include "svc/reload.h"
 #include <signal.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -847,6 +848,79 @@ static void t_quota(void)
 }
 
 /* working-dir / term-signal / env-file */
+/* run-as / nice / oom-adj / rlimit-nofile：解析出来的值必须原样落到字段上，
+ * 越界和查不到的必须拒绝 —— 静默接受一个 -100 的 nice 就是让它永远起不来。 */
+static void t_ids_and_limits(void)
+{
+    static config_t cfg;
+    char err[256] = "";
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "run-as = root\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == 0);
+    OK(cfg.svcs[0].run_gid == 0);
+
+    /* 数字 uid:gid */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "run-as = 1234:5678\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == 1234);
+    OK(cfg.svcs[0].run_gid == 5678);
+
+    /* 只写用户：组取主组，不能留在 root 组 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "run-as = 1234\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == 1234);
+    OK(cfg.svcs[0].run_gid == (gid_t)-1);   /* 数字用户没有主组可查 */
+
+    /* 没写就是没写：不能悄悄变成 uid 0 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == (uid_t)-1);
+    OK(cfg.svcs[0].run_gid == (gid_t)-1);
+    OK(cfg.svcs[0].nice == INT_MIN);
+    OK(cfg.svcs[0].oom_adj == INT_MIN);
+    OK(cfg.svcs[0].nofile_soft == -1);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "nice = -5\noom-adj = -900\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nice == -5);
+    OK(cfg.svcs[0].oom_adj == -900);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "rlimit-nofile = 1024\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nofile_soft == 1024);
+    OK(cfg.svcs[0].nofile_hard == 1024);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "rlimit-nofile = 1024:4096\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nofile_soft == 1024);
+    OK(cfg.svcs[0].nofile_hard == 4096);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "rlimit-nofile = unlimited\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nofile_soft == -2);
+    OK(cfg.svcs[0].nofile_hard == -2);
+
+    /* 拒绝路径：每一条都得真的 -EINVAL，并且 err 里说人话 */
+    err[0] = '\0';
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "run-as = nosuchuser_hinit_test\n", err, sizeof err) == -EINVAL);
+    OK(err[0] != '\0');
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "run-as = root:nosuchgroup_hinit_test\n", err, sizeof err) == -EINVAL);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "nice = 20\n", err, sizeof err) == -EINVAL);
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "nice = -21\n", err, sizeof err) == -EINVAL);
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "oom-adj = 1001\n", err, sizeof err) == -EINVAL);
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "rlimit-nofile = 4096:1024\n", err, sizeof err) == -EINVAL);
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "rlimit-nofile = abc\n", err, sizeof err) == -EINVAL);
+}
+
 static void t_more_keys(void)
 {
     static config_t cfg;
@@ -1096,6 +1170,7 @@ int main(void)
     t_plusassign();
     t_quota();
     t_more_keys();
+    t_ids_and_limits();
     t_scripted();
     t_triggered();
     t_env();

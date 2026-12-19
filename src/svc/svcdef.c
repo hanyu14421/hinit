@@ -3,10 +3,73 @@
 #include "core/prim.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* 只读 /etc/passwd 与 /etc/group，不走 NSS。
+ *
+ * 为什么不用 getpwnam_r：静态二进制的 NSS 靠运行时 dlopen libnss_files.so，
+ * initramfs 里没有那个 .so —— 静态 PID 1 的 run-as 会直接失败，而且 glibc
+ * 在链接期就会警告。PID 1 不该依赖"运行期才加载的插件"这种东西。
+ *
+ * 代价写清楚：只认本地文件，LDAP / sssd 里的用户在这里查不到。
+ * 对开机第一天是对的取舍 —— 那时候网络身份还没起来。 */
+static int lookup_user(const char *name, uid_t *uid, gid_t *gid)
+{
+    char buf[65536];
+    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
+    if (n <= 0) return -ENOENT;
+
+    for (char *p = buf; p && *p; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *next = nl ? nl + 1 : NULL;
+
+        char *f[7];
+        int nf = 0;
+        f[nf++] = p;
+        for (char *q = p; *q && nf < 7; q++)
+            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+        if (nf >= 4 && !strcmp(f[0], name)) {
+            *uid = (uid_t)strtoul(f[2], NULL, 10);
+            *gid = (gid_t)strtoul(f[3], NULL, 10);
+            return 0;
+        }
+        p = next;
+    }
+    return -ENOENT;
+}
+
+static int lookup_group(const char *name, gid_t *gid)
+{
+    char buf[65536];
+    const int n = prim_read_file("/etc/group", buf, sizeof buf);
+    if (n <= 0) return -ENOENT;
+
+    for (char *p = buf; p && *p; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *next = nl ? nl + 1 : NULL;
+
+        char *f[4];
+        int nf = 0;
+        f[nf++] = p;
+        for (char *q = p; *q && nf < 4; q++)
+            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+        if (nf >= 3 && !strcmp(f[0], name)) {
+            *gid = (gid_t)strtoul(f[2], NULL, 10);
+            return 0;
+        }
+        p = next;
+    }
+    return -ENOENT;
+}
 
 void svc_prepare(service_t *s)
 {
@@ -301,6 +364,15 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->out_mode         = OUT_JOURNAL;
     s->working_dir      = NULL;
     s->term_sig         = SIGTERM;
+    /* 身份与限额也是配置，默认值必须写在这里而不是 svc_prepare ——
+     * svcmgr_run 启动时会对每个服务调一次 prepare，写那边就等于
+     * 把刚读进来的 run-as 悄悄清成"没配"。 */
+    s->run_uid          = (uid_t)-1;
+    s->run_gid          = (gid_t)-1;
+    s->nice             = INT_MIN;
+    s->oom_adj          = INT_MIN;
+    s->nofile_soft      = -1;
+    s->nofile_hard      = -1;
     /* 依赖计数归这里清：svc_prepare 只重置运行时，不动配置字段，
      * 所以同一个 config_t 反复 cfg_load_dir 时 ndeps/nbef 会往上累加。
      * 真跑不到（每次进程只 load 一次），但 reload 和测试都在反复 load。 */
@@ -610,6 +682,111 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                 return -EINVAL;
             s->stop_argv = cfg->stop_argv[idx];
             ctx->have_stop_cmd = 1;
+
+        } else if (!strcmp(k, "run-as")) {
+            /* user[:group]。名字查 /etc/passwd，纯数字直接当 uid。
+             * 组不写就用用户的主组 —— 不写组却留着 root 组，是降权最常见的漏。 */
+            char usr[CFG_MAX_ARG_LEN];
+            const char *grp = NULL;
+            const char *colon = strchr(v, ':');
+            size_t ulen = colon ? (size_t)(colon - v) : strlen(v);
+            if (ulen == 0 || ulen >= sizeof usr) {
+                perr(err, errlen, fname, lineno, "run-as 格式：user[:group]");
+                return -EINVAL;
+            }
+            memcpy(usr, v, ulen);
+            usr[ulen] = '\0';
+            if (colon && colon[1]) grp = colon + 1;
+
+            uid_t uid;
+            gid_t gid;
+            char *end = NULL;
+            const long un = strtol(usr, &end, 10);
+            if (end && *end == '\0' && un >= 0) {
+                uid = (uid_t)un;
+                gid = (gid_t)-1;
+            } else {
+                if (lookup_user(usr, &uid, &gid) < 0) {
+                    perr(err, errlen, fname, lineno, "run-as 在 /etc/passwd 里找不到 '%s'", usr);
+                    return -EINVAL;
+                }
+            }
+
+            if (grp) {
+                char *ge = NULL;
+                const long gn = strtol(grp, &ge, 10);
+                if (ge && *ge == '\0' && gn >= 0) {
+                    gid = (gid_t)gn;
+                } else {
+                    if (lookup_group(grp, &gid) < 0) {
+                        perr(err, errlen, fname, lineno, "run-as 在 /etc/group 里找不到 '%s'", grp);
+                        return -EINVAL;
+                    }
+                }
+            }
+            s->run_uid = uid;
+            s->run_gid = gid;
+
+        } else if (!strcmp(k, "nice")) {
+            char *end = NULL;
+            const long n = strtol(v, &end, 10);
+            if (!end || *end != '\0' || n < -20 || n > 19) {
+                perr(err, errlen, fname, lineno, "nice 要在 -20..19 之间，得到 '%s'", v);
+                return -EINVAL;
+            }
+            s->nice = (int)n;
+
+        } else if (!strcmp(k, "oom-adj")) {
+            char *end = NULL;
+            const long n = strtol(v, &end, 10);
+            if (!end || *end != '\0' || n < -1000 || n > 1000) {
+                perr(err, errlen, fname, lineno, "oom-adj 要在 -1000..1000 之间，得到 '%s'", v);
+                return -EINVAL;
+            }
+            s->oom_adj = (int)n;
+
+        } else if (!strcmp(k, "rlimit-nofile")) {
+            /* soft[:hard]，只写一个则两者相同。不限写作 unlimited。 */
+            char soft[32];
+            const char *hard = NULL;
+            const char *colon = strchr(v, ':');
+            size_t slen = colon ? (size_t)(colon - v) : strlen(v);
+            if (slen == 0 || slen >= sizeof soft) {
+                perr(err, errlen, fname, lineno, "rlimit-nofile 格式：soft[:hard]");
+                return -EINVAL;
+            }
+            memcpy(soft, v, slen);
+            soft[slen] = '\0';
+            if (colon && colon[1]) hard = colon + 1;
+
+            long a, b;
+            if (!strcmp(soft, "unlimited")) a = -2;   /* -2 = RLIM_INFINITY */
+            else {
+                char *e2 = NULL;
+                a = strtol(soft, &e2, 10);
+                if (!e2 || *e2 != '\0' || a < 0) {
+                    perr(err, errlen, fname, lineno, "rlimit-nofile soft 非法 '%s'", soft);
+                    return -EINVAL;
+                }
+            }
+            b = a;
+            if (hard) {
+                if (!strcmp(hard, "unlimited")) b = -2;
+                else {
+                    char *e3 = NULL;
+                    b = strtol(hard, &e3, 10);
+                    if (!e3 || *e3 != '\0' || b < 0) {
+                        perr(err, errlen, fname, lineno, "rlimit-nofile hard 非法 '%s'", hard);
+                        return -EINVAL;
+                    }
+                }
+            }
+            if (b >= 0 && a >= 0 && b < a) {
+                perr(err, errlen, fname, lineno, "rlimit-nofile hard 小于 soft");
+                return -EINVAL;
+            }
+            s->nofile_soft = a;
+            s->nofile_hard = b;
 
         } else if (!strcmp(k, "restart")) {
             if (!strcmp(v, "never"))        s->restart = RS_NEVER;

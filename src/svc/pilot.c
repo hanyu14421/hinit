@@ -116,10 +116,23 @@ int pilot_start(service_t *s, uint64_t now)
                  : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
                  : PRIM_OUT_NONE;
 
+    /* 身份与限额原样从配置搬进 spawn。这里不做任何"取默认值"的加工 ——
+     * 哨兵一路传到 prim，只有 prim 知道 -1 和 INT_MIN 是什么意思。 */
+    const spawn_opts_t so = {
+        .wd        = s->working_dir,
+        .join_file = join[0] ? join : NULL,
+        .out_mode  = om,
+        .uid       = s->run_uid,
+        .gid       = s->run_gid,
+        .nice      = s->nice,
+        .oom_adj   = s->oom_adj,
+        .nofile_soft = s->nofile_soft,
+        .nofile_hard = s->nofile_hard,
+    };
+
     pid_t p = 0;
     int rd = -1;
-    int r = prim_spawn_at(s->argv, s->envp, join[0] ? join : NULL,
-                          s->working_dir, om, &rd, &p);
+    int r = prim_spawn_opts(s->argv, s->envp, &so, &rd, &p);
     if (r == 0) {
         s->out_r = rd;
         s->out_owner_pid = p;
@@ -139,12 +152,14 @@ int pilot_start(service_t *s, uint64_t now)
              * 从 STARTING 一步落到 DOWN，fail=F_EXEC 记住原因。 */
             (void)state_go(&s->cur, W_SPAWN_GAVE_UP);
             s->settled = 1;               /* 不是用户要停，是系统放弃 */
-            svc_log(s, "exec failed, giving up");
+            /* 带上 errno 名字：EPERM 和 ENOENT 的处理人不一样 ——
+             * 前者是 run-as/限额没权限，后者是 command 写错路径。 */
+            svc_log(s, "spawn failed (%s), giving up", strerror(-r));
             return r;
         }
         (void)state_go(&s->cur, W_SPAWN_FAILED);
         s->next_ms = now + pilot_backoff_ms(s);
-        svc_log(s, "exec failed -> backoff");
+        svc_log(s, "spawn failed (%s) -> backoff", strerror(-r));
         return r;
     }
 
