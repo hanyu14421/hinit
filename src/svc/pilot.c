@@ -20,7 +20,12 @@ uint64_t pilot_backoff_ms(const service_t *s)
 {
     uint64_t base = s->restart_delay_ms ? s->restart_delay_ms : 100;
     unsigned sh = s->restarts > 6 ? 5 : (s->restarts > 0 ? s->restarts - 1 : 0);
-    uint64_t v = base << sh;
+    /* 先挡上限再移位。restart-delay 只校验"是非负整数"，没说上限，
+     * 有人写个 2^60 就会在移位里回绕成一个很小的退避 —— 那正好是
+     * 配置最不希望发生的事（写了个大数，得到的是秒级重试）。
+     * 反正结果本来就要 clamp 到 60000，base 已经到顶就直接返回。 */
+    if (base >= 60000) return 60000;
+    const uint64_t v = base << sh;
     return v > 60000 ? 60000 : v;
 }
 
@@ -118,6 +123,11 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         s->fail = F_EXEC;
         s->pid  = 0;
         s->restarts++;
+
+        /* 笼子是这一轮建的，进程却没起来：留着它就是一份"这个服务有
+         * 后代"的假证据。exec 失败时子进程可能还在笼子里退出，拆不掉
+         * 就留给下一轮 cgroup_open 清空重建，不在这里硬等。 */
+        if (s->cg_ok && cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
 
         /* exec 失败也必须服从重启策略。原实现直接进退避，
          * 于是 restart=never 的服务 exec 失败会永远重试 ——
