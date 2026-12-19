@@ -94,7 +94,7 @@ jobs:
         run: |
           mkdir -p evidence
           meson setup build --buildtype=debug -Dwerror=true \
-            -Db_sanitize=${{ matrix.san }} -Dstatic_binary=false \
+            -Db_sanitize=${{ matrix.san }} \
             2>&1 | tee evidence/configure.log
 
       - name: Build
@@ -185,7 +185,7 @@ jobs:
 
       - name: Configure, build, test
         run: |
-          meson setup build --buildtype=debug -Dwerror=true -Db_coverage=true -Dstatic_binary=false
+          meson setup build --buildtype=debug -Dwerror=true -Db_coverage=true
           meson compile -C build -j"$(nproc)"
           meson test -C build --print-errorlogs --num-processes 1
 
@@ -286,7 +286,7 @@ jobs:
 
       - name: Build static
         run: |
-          meson setup build --buildtype=debug
+          meson setup build --buildtype=debug -Dstatic_binary=true
           meson compile -C build hinit-static hinitctl-static
 
       - name: Assemble initramfs

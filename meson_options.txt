@@ -1,6 +1,6 @@
 option('static_binary',
   type: 'boolean',
-  value: true,
+  value: false,
   description: 'Build hinit-static (for initramfs / QEMU PID 1 testing)')
 
 option('std',

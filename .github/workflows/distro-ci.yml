@@ -104,10 +104,15 @@ jobs:
                 command -v llvm-ar >/dev/null 2>&1 && export AR=llvm-ar RANLIB=llvm-ranlib
               fi
 
+              extra=""
+              if [ "$STATIC" = true ] && [ "$cc" = gcc ] && [ "$bt" = debug ]; then
+                extra="-Dstatic_binary=true"
+              fi
+
               if [ "$bt" = release ]; then
-                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true
+                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true $extra
               else
-                meson setup "$dir" --buildtype=debug -Dwerror=true
+                meson setup "$dir" --buildtype=debug -Dwerror=true $extra
               fi
               meson compile -C "$dir" -j2
               meson test -C "$dir" --print-errorlogs --num-processes 2

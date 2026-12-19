@@ -17,11 +17,16 @@ meson setup build
 ninja -C build
 ```
 
-默认构建 `hinit`（动态）和 `hinit-static`（静态，给 initramfs 用）。不要静态版：
+默认只构建动态二进制 `hinit` 和 `hinitctl`。给 initramfs 或裸机当 PID 1 用时
+才需要静态版，显式打开：
 
 ```sh
-meson setup build -Dstatic_binary=false
+meson setup build -Dstatic_binary=true
+ninja -C build hinit-static hinitctl-static
 ```
+
+静态构建和 sanitizer 互斥（`-static` 与 `-fsanitize` 不能同时给），开了 sanitizer 时即使
+`-Dstatic_binary=true` 也不会产出静态目标。
 
 C 标准由构建脚本探测：从 `-std=c23` 试到 `-std=c17`，编译器认哪个用哪个。
 gcc 11 只认 `c2x`，gcc 13+ 和 clang 16+ 认 `c23`，所以不写死。

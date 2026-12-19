@@ -80,7 +80,7 @@ endif
 # ---- hinitctl：控制面客户端 ----
 # 独立二进制，不链接 core_src —— 客户端和服务端之间只有 JSON 这一层契约。
 hinitctl = executable('hinitctl', 'client/hinitctl.c', install: true)
-if have_static
+if have_static and get_option('static_binary')
   executable('hinitctl-static', 'client/hinitctl.c',
     link_args: ['-static'],
     build_by_default: true)
