@@ -312,6 +312,10 @@ jobs:
           set -eu
           kernel="$(ls /boot/vmlinuz-*-generic 2>/dev/null | head -1)"
           test -n "$kernel"
+          # runner 上 /boot/vmlinuz-* 是 600 root:root，qemu 用非特权用户读不到
+          sudo cp "$kernel" vmlinuz
+          sudo chmod 644 vmlinuz
+          kernel="$PWD/vmlinuz"
           timeout 60 qemu-system-x86_64 -kernel "$kernel" -initrd initramfs.cpio.gz \
             -append "console=ttyS0 panic=-1 quiet" -nographic -no-reboot \
             -m 512 -smp 1 -nic none 2>&1 | tee boot.log || true
