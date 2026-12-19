@@ -16,6 +16,10 @@
 
 #define HINIT_CTL_PATH "/run/hinit.sock"
 
+/* listen backlog。4 太小：客户端突发几条连接就会撞 EAGAIN，而控制面本来
+ * 就是"人在连着敲"的场景。连接表是 8 槽，backlog 给到两倍留余量。 */
+#define HINIT_CTL_BACKLOG 16
+
 typedef enum {
     CTL_CMD_UNKNOWN = 0,
     CTL_CMD_STATUS,

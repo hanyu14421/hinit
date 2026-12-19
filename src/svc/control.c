@@ -12,7 +12,11 @@ int control_listen(const char *path)
     if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
         return -ENAMETOOLONG;
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    /* NONBLOCK 是必须的：主循环现在用 accept 循环把 backlog 一次收干净，
+     * 阻塞的 listen fd 会在收完之后把整条循环挂在 accept4 上 —— 和"阻塞
+     * read 冻住 init"是同一个病的另一个入口。SOCK_NONBLOCK 在这里只作用于
+     * 监听 socket 本身，accept 出来的 c 另外由 accept4 的标志决定。 */
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0)
         return -errno;
 
@@ -56,7 +60,7 @@ int control_listen(const char *path)
         close(fd);
         return e;
     }
-    if (listen(fd, 4) < 0) {
+    if (listen(fd, HINIT_CTL_BACKLOG) < 0) {
         int e = -errno;
         close(fd);
         return e;

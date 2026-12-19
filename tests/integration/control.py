@@ -107,6 +107,26 @@ except OSError:
 s.close()
 ok(closed, "半条请求在 2 秒超时后被关（没有占着槽不放）")
 
+# 5) 慢速发送：绝对 deadline 下，每 1.2 秒一个字节也占不住槽。
+#    空闲 deadline 会允许它续期，8 个这样的客户端就能把控制面锁死。
+s = conn()
+s.settimeout(4)
+s.sendall(b"{")
+time.sleep(1.2)
+try:
+    s.sendall(b'"')
+except OSError:
+    pass
+time.sleep(1.2)                     # 距 accept 已 2.4 秒，超过 2 秒绝对上限
+try:
+    drip = s.recv(10)
+except socket.timeout:
+    drip = "TIMEOUT"
+except OSError:
+    drip = b""
+s.close()
+ok(drip == b"", "慢速发送的请求在 2 秒绝对上限被关：实际 %r" % (drip,))
+
 # 5) 表满：8 个槽占满后第 9 条被丢弃，但进程不许崩
 holders = []
 for _ in range(8):
@@ -114,21 +134,30 @@ for _ in range(8):
         h = conn()
         h.sendall(b"x")     # 发一个字节：服务端才会 accept 并把它放进槽里占住
         holders.append(h)
-    except OSError:
+    except OSError as e:
+        print("      第 %d 条 holder 建立失败: %r" % (len(holders) + 1, e))
         break
 time.sleep(0.3)             # 等 8 个都进表，别让第 9 条挤进还没 accept 的空位
+ok(len(holders) == 8, "8 条连接都建立成功（表真的有 8 个槽）")
+
+# 关键：socket.timeout 是 OSError 的子类。用 except OSError 兜住一切的话，
+# "第 9 条被 accept 了、只是我们等不到响应"也会被当成"被拒绝"——测试通过而
+# 什么都没验证。所以三种结局必须分开：EOF = 被拒（对），超时 = 没被拒（错），
+# 收到数据 = 更错。
+d9 = None
 try:
     s9 = conn()
     s9.settimeout(1.5)
     try:
         d9 = s9.recv(10)
+    except socket.timeout:
+        d9 = "TIMEOUT"
     except OSError:
         d9 = b""
     s9.close()
 except OSError as e:
-    d9 = None
-    print("      第 9 条连接直接失败: %s" % e)
-ok(d9 == b"", "第 9 条连接被立刻丢弃（表满，不排队也不崩）")
+    d9 = "CONNECT-FAIL: %s" % e
+ok(d9 == b"", "第 9 条连接被立刻丢弃（表满）：实际 %r" % (d9,))
 ok(p.poll() is None, "表满之后 hinit 还活着")
 
 for h in holders:

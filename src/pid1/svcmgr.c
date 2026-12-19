@@ -349,7 +349,7 @@ static void ctl_expire(int ep, uint64_t now)
 /* 1 = 一条请求到齐了（buf 以 NUL 结尾），0 = 还没读完等下一轮，
  * -1 = 这个连接不该继续（对端关了 / 超过一行还没换行 / 读错误）。
  * 永远不阻塞：宁可丢一个对端，也不让单线程主循环停下来等它。 */
-static int ctl_fill(ctl_conn_t *c, uint64_t now)
+static int ctl_fill(ctl_conn_t *c)
 {
     for (;;) {
         if (c->got >= sizeof c->buf - 1) return -1;   /* 满了还没有换行，不是我们的协议 */
@@ -361,7 +361,10 @@ static int ctl_fill(ctl_conn_t *c, uint64_t now)
         }
         if (r == 0) return -1;                        /* 对端关了却没把一条说完 */
         c->got += (size_t)r;
-        c->deadline = now + CTL_CONN_TIMEOUT_MS;   /* 还在发，就再给一轮 */
+        /* deadline 不在这里刷新：它是"从 accept 起 2 秒"，不是"空闲 2 秒"。
+         * 区别在于谁能占住槽 —— 空闲超时下，一个每 1.9 秒发一个字节的客户端
+         * 可以一直占着，8 个这样的连接就能把控制面锁死。控制请求是一问一答的
+         * 一行，本来就不存在"合法的长请求"，所以这里要的是绝对上限。 */
         if (memchr(c->buf, '\n', c->got)) {
             c->buf[c->got] = '\0';
             return 1;
@@ -624,8 +627,12 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                  *   留下一条永远 HUP 的死注册；
                  * NONBLOCK —— 一端连上却不发数据，阻塞 read 会把整个 init
                  *   挂在那儿。这不是理论风险，是本地任意同用户进程都能做的事。 */
-                int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-                if (c >= 0) {
+                /* 一次事件要把 backlog 收干净，不是收一条就走。每次 epoll
+                 * 只 accept 一个的话，突发 N 条连接要 N 轮才能收完，中间
+                 * 客户端撞上满队列就是 EAGAIN —— 实测连 8 条时第 6 条会失败。 */
+                for (;;) {
+                    int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+                    if (c < 0) break;                   /* EAGAIN：收干净了 */
                     /* 只收连接，不在这里读：数据可能还没到（见连接表注释） */
                     ctl_conn_t *cn = ctl_slot_free();
                     if (!cn) { close(c); continue; }    /* 表满就丢，控制面不排队 */
@@ -644,7 +651,7 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
             /* 控制连接：攒到一条完整请求再处理。 */
             ctl_conn_t *cn = ctl_slot(outs[i].data.fd);
             if (cn) {
-                const int fr = ctl_fill(cn, now);
+                const int fr = ctl_fill(cn);
                 if (fr > 0) ctl_handle(cn->fd, cn->buf, m, now, &exit_req);
                 if (fr != 0) ctl_drop(ep, cn);
                 continue;
