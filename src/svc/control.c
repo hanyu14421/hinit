@@ -21,7 +21,26 @@ int control_listen(const char *path)
     a.sun_family = AF_UNIX;
     memcpy(a.sun_path, path, strlen(path) + 1);
 
-    (void)unlink(path);              /* 上次崩溃留下的 socket 文件 */
+    /* 路径上已经有东西时不许无脑删：hinit 是 init，删错了没人能纠正它。
+     * 判据和服务 socket 一样（sock.c 的 sock_path_live）：只有"确实是
+     * socket 且上面没人监听"（上次崩溃的残留）才删。有人在听 → 那是别的
+     * 实例，报 EADDRINUSE；不是 socket → 可能是用户自己的文件，报 EEXIST
+     * 让调用方决定，绝不替人删。 */
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            close(fd);
+            return -EEXIST;
+        }
+        const int live = sock_path_live(path);
+        if (live == 1) { close(fd); return -EADDRINUSE; }
+        if (live < 0)  { close(fd); return live; }
+        if (unlink(path) < 0) {
+            const int ue = -errno;
+            close(fd);
+            return ue;
+        }
+    }
 
     if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0) {
         int e = -errno;

@@ -246,6 +246,14 @@ socket-uid = myd
 路径已存在时会先探活：不是 socket 直接 `-EEXIST` 报错**绝不删**；是 socket 但没人
 在听（`ECONNREFUSED`/`ENOENT`）才当残留 `unlink` 掉重建。
 
+**"绝不删"必须管到退出清理。** 这里原先是个事故：配了一个被别人占着的路径，hinit
+一边在日志里写 `socket-listen 失败（Address already in use），服务不启动`，一边在
+退出时把那个路径 `unlink` 了 —— 别人的 socket 入口、或者一个普通文件，就这么没了。
+现在只有 `sock_open` 真的 `bind` 成功过（`s->sock_owned`）才允许删；失败路径上
+`owned` 是 0，`sock_close` 一个字节都不碰。控制面有同一个毛病（`bind` 之前无条件
+`unlink`），改成了同样的三段判据：不是 socket → `EEXIST`，有人在听 → `EADDRINUSE`，
+是死 socket 才删。三种情形都有单测钉着（`t_sock_own`）。
+
 `chain-to` 是关机最后一步：服务停干净、`svcmgr` 返回之后，`execv` 配置的那条路径，
 不再 `reboot(2)`。用来做 soft-reboot、kexec，或者把控制权交给下一个 init。
 exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1，它再失败退出，
@@ -327,6 +335,19 @@ hinitctl halt
 - `SOCK_CLOEXEC` —— 服务不能继承控制连接，否则客户端断开后 epoll 里会留一条永远 HUP 的死注册。
 - `SOCK_NONBLOCK` —— 这里曾经是阻塞 fd：**一个只 `connect`、不发一个字节的对端，能把整个 init 冻在 `read()` 上**。单线程一停，SIGCHLD、定时器、reconcile 全停。实测过：修复前一条静默连接让后续 `hinitctl status` 卡住超过 3 秒（实际是无限），修复后 8 ms 返回。本地任意同用户进程都能做到这件事，所以它不是理论风险。
 
+还有一条更隐蔽的：**`accept` 返回不代表对方的数据已经到了。** `connect` 和 `write`
+是两次系统调用，中间可能被调度走；内核从 backlog 里交出来的是"连接"，不是"连接上的
+字节"。所以 accept 之后立刻 `read` 拿到 `EAGAIN` 是常态 —— 而"一次 `EAGAIN` 就关连接"
+会让 `hinitctl` 随机失败：实测修复前 `hinitctl status` 连发 20 次，**16 次报
+`write: Broken pipe`**。
+
+现在的做法是 accept 之后只把 fd 记进一张 8 槽的连接表、挂 `EPOLLIN`，等数据到了再读，
+攒到换行才算一条请求 —— `SOCK_STREAM` 不保留消息边界，一条 JSON 被拆成两段到达是合法
+传输，不是错误（实测：先发 `{"cmd":`、隔 300 ms 再发 `"status"}`，能正常应答）。
+代价是一条连上就不说话的连接能占住一个槽，所以每个槽 2 秒没攒出一条完整请求就关掉；
+这个 deadline 也算进 `epoll_wait` 的超时里 —— 不算进去的话，没有别的事件时根本没人来
+回收它（半条请求实测 2.00 秒被关）。
+
 ## 状态
 
 五个状态：`down` `starting` `up` `stopping` `failed`。每个状态都带一个"为什么在这儿"的理由，`hinitctl table` 能打出来。
@@ -356,5 +377,10 @@ hinit: ../src/core/state.c:159: state_go: Assertion `!"transition has no meaning
 ## 限制
 
 - 不做 dbus、logind
+- 关机时会等**进程组 / cgroup 里所有进程**结束，不只看主 pid。`bgprocess` 的主进程
+  `fork` 完就退出，表里 `pid` 已经是 0，只看主 pid 会让关机在这里直接 `return`，
+  把后台子孙留给后来的世界（`chain-to` 交棒时尤其明显）。宽限 2 秒之后 `SIGKILL`，
+  每秒重发直到清空。实测：一个忽略 `SIGTERM` 的后台 `sleep`，修复前 hinit 15 ms 就
+  退出、`sleep` 还活着；修复后等 2052 ms、`sleep` 没了。
 - cgroup 配额不保证生效（依赖内核配置），降级是正常路径
 - `env` 改完要重启服务才生效

@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 static int has_env(char *const *envp, const char *kv);
 
@@ -1062,6 +1064,7 @@ static void t_more_keys(void)
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
     if (system(cmd) != 0) printf("SKIP  清理失败\n");
 }
+
 
 /* scripted：启动脚本退出 0 才算就绪，停止跑另一个脚本 */
 static void t_scripted(void)

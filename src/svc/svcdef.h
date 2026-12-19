@@ -236,6 +236,12 @@ typedef struct service {
      * 客户端看到的是一次莫名其妙的断开。-1 = 没有或没建。 */
     int         sock_fd;
 
+    /* 运行期：这个路径确实是本进程 bind 出来的。
+     * 只有它为真才允许 unlink —— 配了 socket-listen 但 sock_open 失败
+     * （路径被别人占着、或者根本是个普通文件）时，路径上不是我们的东西，
+     * 退出清理不能顺手删掉。 */
+    int         sock_owned;
+
     /* 运行期：起过至少一次。prepared-by 靠它区分"首次启动"（准备工作还没做过，
      * 不用重做）和"重启"（准备工作必须重来）。 */
     int ever_up;
@@ -292,6 +298,11 @@ typedef struct service {
  * 起来之后第一件事就是 accept 一个不存在的 fd。 */
 int  sock_open(service_t *s);
 void sock_close(service_t *s);
+
+/* 这个路径上有没有活着的监听者：1 有，0 没有（残留文件），负 = 判断不了。
+ * control_listen 用它决定"能不能删掉路径上那个旧 socket"—— 一个 init
+ * 不能因为要重建自己的入口，就把别人的入口拔掉。 */
+int  sock_path_live(const char *path);
 
 const char *svc_id_backend(void);   /* "nss" 或 "file"，glibc 动态构建才有 NSS */
 void       svc_prepare(service_t *s);

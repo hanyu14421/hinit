@@ -25,7 +25,7 @@
  * 如果那个 socket 是别的进程正在用的，删掉就等于把它的入口拔了 ——
  * 而 hinit 是 init，它删错了没人能纠正它。
  * connect 到没人监听的 unix socket 返回 ECONNREFUSED，这是唯一可靠的"死的"信号。 */
-static int sock_alive(const char *path)
+int sock_path_live(const char *path)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -errno;
@@ -69,7 +69,7 @@ int sock_open(service_t *s)
              * 绝不替人删一个普通文件。 */
             struct stat st;
             if (lstat(s->sock_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
-                const int alive = sock_alive(s->sock_path);
+                const int alive = sock_path_live(s->sock_path);
                 if (alive == 1) { close(fd); return -EADDRINUSE; }
                 if (alive < 0)  { close(fd); return alive; }
                 if (unlink(s->sock_path) < 0) {
@@ -120,7 +120,8 @@ int sock_open(service_t *s)
         }
     }
 
-    s->sock_fd = fd;
+    s->sock_fd    = fd;
+    s->sock_owned = 1;      /* bind 成功 = 这个路径归我们，sock_close 才准删 */
     return 0;
 }
 
@@ -131,6 +132,11 @@ void sock_close(service_t *s)
         s->sock_fd = -1;
     }
     /* 删文件只在"这个路径确实是我们建的"时才做。判据不是"配了路径"——
-     * 配置写了但 socket_open 失败的话，路径上可能是别人的东西。 */
-    if (s->sock_path) (void)unlink(s->sock_path);
+     * 配置写了但 sock_open 失败的话，路径上可能是别人的东西：
+     * 别的进程正在监听的 socket（删掉等于拔了它的入口），或者一个普通
+     * 文件（比如用户拿它当锁文件）。所以只认 sock_owned。 */
+    if (s->sock_owned) {
+        (void)unlink(s->sock_path);
+        s->sock_owned = 0;
+    }
 }

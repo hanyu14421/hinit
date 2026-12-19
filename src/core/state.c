@@ -138,21 +138,20 @@ int state_go(state_t *cur, why_t why)
     if (to == S_SAME) {
         /* 非法转换。以前这里只有 debug 的 assert 加一句 -EPERM，而调用点
          * 多数写的是 (void)state_go(...) —— 一旦 NDEBUG，这条路径就彻底
-         * 静默：状态没动，没人知道发生过什么。PID 1 里静默比崩更坏，崩了
-         * 至少看得见。
+         * 静默：状态没动，没人知道发生过什么。PID 1 里静默比崩更坏。
          *
-         * 所以先记账再返回：计数 + 一行 stderr。不主动 abort —— 让 init
-         * 因为一个记账 bug 自杀，比记错一笔严重得多。 */
-        g_violations++;
-        g_last_from = from;
-        g_last_why  = why;
-        /* 先留证据再炸。assert 自己只会打一句断言文本加源文件行号 ——
-         * 崩了之后没人能从 "transition has no meaning" 反推出是哪个态、
-         * 哪条理由。PID 1 崩一次就是一次 panic，证据只有这一次机会。
+         * 现在的行为是"留证据再崩"：先记账（计数 + 上一对），打一行人能
+         * 读的 stderr，然后 assert。assert 自己只会说一句断言文本加源文件
+         * 行号，崩了之后没人能从 "transition has no meaning" 反推出是哪个
+         * 态、哪条理由 —— 而 PID 1 崩一次就是一次 panic，证据只有这一次
+         * 机会。
          *
          * 产品的 assert 不会被 NDEBUG 删掉（meson.build 对 hinit 钉了
          * b_ndebug=false），所以这里不需要"release 下改走返回值"的分支：
          * 非法转换在产品里必然 abort，-EPERM 只对测试可见。 */
+        g_violations++;
+        g_last_from = from;
+        g_last_why  = why;
         if (g_report)
             fprintf(stderr, "hinit: 非法转换 %s --%s--> ?（表里没有这条边）\n",
                     state_name(from), why_name(why));

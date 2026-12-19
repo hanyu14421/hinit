@@ -55,17 +55,23 @@ static void stop_all(service_t *svcs, int n)
             /* 非本表进程（孤儿）在这里丢弃 —— 由上层宿主负责兜底 */
         }
 
+        /* 判据不能只看主 pid。bgprocess 的主进程 fork 完就退出，表里 pid
+         * 已经是 0，而后台子孙还在同一个进程组 / cgroup 里跑 —— 只看 pid
+         * 会让关机在这里直接 return：既不确知它们死了，也不升级 SIGKILL，
+         * 那些进程就留给了后来的世界（chain-to 交棒时尤其糟）。 */
         int alive = 0;
         for (int i = 0; i < n; i++)
-            if (svcs[i].pid > 0) alive++;
+            if (svcs[i].pid > 0 || pilot_alive_in(&svcs[i])) alive++;
         if (!alive) return;
 
         if (ms_now() >= kill_at) {
-            for (int i = 0; i < n; i++)
-                if (svcs[i].pid > 0) {
-                    (void)prim_kill(svcs[i].pid, SIGKILL);
+            for (int i = 0; i < n; i++) {
+                if (svcs[i].pid > 0) (void)prim_kill(svcs[i].pid, SIGKILL);
+                if (svcs[i].pid > 0 || pilot_alive_in(&svcs[i])) {
+                    (void)pilot_kill_hard(&svcs[i]);
                     svc_log(&svcs[i], "SIGKILL (shutdown grace expired)");
                 }
+            }
             kill_at = ms_now() + 1000;
         }
         struct timespec ts = { 0, 20 * 1000000 };
@@ -273,20 +279,89 @@ static service_t *svc_by_out_fd(service_t *svcs, int n, int fd)
     return NULL;
 }
 
-static void ctl_serve(int cfd, svcmgr_t *m, uint64_t now, svcmgr_exit_t *exit_req)
+/* ---- 控制连接表 ----
+ * 这是为什么它存在：accept 返回的那一刻，客户端的数据**不一定到了**。
+ * connect 和 write 是两次系统调用，中间可能被调度走；内核在 listen backlog
+ * 里给的是"连接"，不是"连接上的字节"。所以 accept 之后立刻 read 拿到
+ * EAGAIN 是常态，不是异常 —— 而"一次 EAGAIN 就关连接"的实现会让 hinitctl
+ * 随机报 write: Broken pipe（实测 20 次里 16 次失败）。
+ *
+ * 有了表，一条请求可以跨多轮 epoll 攒齐，顺带解决 SOCK_STREAM 不保边界
+ * 的问题：半条 JSON 不再被当成 unknown command。表很小 —— 控制面是人在用
+ * 的，并发一只手数得过来。 */
+#define CTL_MAXCONN 8
+#define CTL_REQ_MAX 256
+#define CTL_CONN_TIMEOUT_MS 2000u   /* 一条请求 2 秒攒不齐，就不是人在打字 */
+
+typedef struct {
+    int      fd;                    /* -1 = 空槽 */
+    size_t   got;
+    uint64_t deadline;
+    char     buf[CTL_REQ_MAX];
+} ctl_conn_t;
+
+static ctl_conn_t g_conns[CTL_MAXCONN];
+
+static ctl_conn_t *ctl_slot(int fd)
 {
-    char req[256];
-    ssize_t r;
-    do { r = read(cfd, req, sizeof req - 1); } while (r < 0 && errno == EINTR);
-    if (r <= 0) {
-        /* 连接是非阻塞的，EAGAIN 的意思是"连上了，但一个字都还没发"。
-         * 以前这里用的是阻塞 fd：一个只 connect、不说话的对端能把主循环
-         * 永久挂在这条 read 上 —— 单线程一停，SIGCHLD、定时器、reconcile
-         * 全停，整个 init 冻结。控制协议是一问一答的单行请求，一次 write
-         * 就能到齐，所以"没读到"就是"这个对端不值得等"。 */
-        return;
+    for (int i = 0; i < CTL_MAXCONN; i++)
+        if (g_conns[i].fd == fd) return &g_conns[i];
+    return NULL;
+}
+
+static ctl_conn_t *ctl_slot_free(void)
+{
+    for (int i = 0; i < CTL_MAXCONN; i++)
+        if (g_conns[i].fd < 0) return &g_conns[i];
+    return NULL;
+}
+
+static void ctl_drop(int ep, ctl_conn_t *c)
+{
+    if (c->fd < 0) return;
+    (void)epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, NULL);
+    close(c->fd);
+    c->fd  = -1;
+    c->got = 0;
+}
+
+/* 连上不发、发一半不发的连接不能永远占着槽：控制面只有 8 个位置。 */
+static void ctl_expire(int ep, uint64_t now)
+{
+    for (int i = 0; i < CTL_MAXCONN; i++)
+        if (g_conns[i].fd >= 0 && now >= g_conns[i].deadline)
+            ctl_drop(ep, &g_conns[i]);
+}
+
+/* 1 = 一条请求到齐了（buf 以 NUL 结尾），0 = 还没读完等下一轮，
+ * -1 = 这个连接不该继续（对端关了 / 超过一行还没换行 / 读错误）。
+ * 永远不阻塞：宁可丢一个对端，也不让单线程主循环停下来等它。 */
+static int ctl_fill(ctl_conn_t *c, uint64_t now)
+{
+    for (;;) {
+        if (c->got >= sizeof c->buf - 1) return -1;   /* 满了还没有换行，不是我们的协议 */
+        const ssize_t r = read(c->fd, c->buf + c->got, sizeof c->buf - 1 - c->got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) return 0;
+            return -1;
+        }
+        if (r == 0) return -1;                        /* 对端关了却没把一条说完 */
+        c->got += (size_t)r;
+        c->deadline = now + CTL_CONN_TIMEOUT_MS;   /* 还在发，就再给一轮 */
+        if (memchr(c->buf, '\n', c->got)) {
+            c->buf[c->got] = '\0';
+            return 1;
+        }
     }
-    req[r] = '\0';
+}
+
+/* 一条完整请求的处理与回包。写回是尽力而为：对端不读、缓冲区满
+ * （EAGAIN）就直接放弃 —— 单线程的 init 不能为了把一段 JSON 塞进
+ * 一个不读的 socket 而原地打转。 */
+static void ctl_handle(int cfd, const char *req, svcmgr_t *m, uint64_t now,
+                       svcmgr_exit_t *exit_req)
+{
 
     char out[4096];
     ctl_req_t q;
@@ -498,6 +573,14 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
             uint64_t d = dl > now ? dl - now : 0;
             timeout = d > 1000 ? 1000 : (int)d;
         }
+        /* 控制连接的回收也要有人叫醒 epoll：没有这一条，ctl_expire 只在
+         * "有别的事件"时才跑，一条连上不发垃圾的连接会一直占着槽 ——
+         * 而没有任何事件时 epoll_wait(-1) 永远不返回。 */
+        for (int i = 0; i < CTL_MAXCONN; i++)
+            if (g_conns[i].fd >= 0) {
+                uint64_t d = g_conns[i].deadline > now ? g_conns[i].deadline - now : 0;
+                if (timeout < 0 || (uint64_t)timeout > d) timeout = (int)d;
+            }
         if (m->demo_sec) {
             uint64_t total = (uint64_t)m->demo_sec * 1000u;
             uint64_t elapsed = now - t0;
@@ -525,9 +608,27 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                  *   挂在那儿。这不是理论风险，是本地任意同用户进程都能做的事。 */
                 int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
                 if (c >= 0) {
-                    ctl_serve(c, m, now, &exit_req);
-                    close(c);
+                    /* 只收连接，不在这里读：数据可能还没到（见连接表注释） */
+                    ctl_conn_t *cn = ctl_slot_free();
+                    if (!cn) { close(c); continue; }    /* 表满就丢，控制面不排队 */
+                    cn->fd       = c;
+                    cn->got      = 0;
+                    cn->deadline = now + CTL_CONN_TIMEOUT_MS;
+                    struct epoll_event evc = { .events = EPOLLIN, .data.fd = c };
+                    if (epoll_ctl(ep, EPOLL_CTL_ADD, c, &evc) < 0) {
+                        close(c);
+                        cn->fd = -1;
+                    }
                 }
+                continue;
+            }
+
+            /* 控制连接：攒到一条完整请求再处理。 */
+            ctl_conn_t *cn = ctl_slot(outs[i].data.fd);
+            if (cn) {
+                const int fr = ctl_fill(cn, now);
+                if (fr > 0) ctl_handle(cn->fd, cn->buf, m, now, &exit_req);
+                if (fr != 0) ctl_drop(ep, cn);
                 continue;
             }
 
@@ -567,6 +668,7 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
         }
         reconcile(m->svcs, m->n, now);
         out_register(ep, m->svcs, m->n);
+        ctl_expire(ep, now);
     }
 
     stop_all(m->svcs, m->n);
@@ -577,6 +679,8 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     for (int i = 0; i < m->n; i++)
         if (m->svcs[i].sock_path) sock_close(&m->svcs[i]);
 
+    for (int i = 0; i < CTL_MAXCONN; i++)
+        if (g_conns[i].fd >= 0) ctl_drop(ep, &g_conns[i]);
     if (lfd >= 0) close(lfd);
     close(ep);
     close(sfd);

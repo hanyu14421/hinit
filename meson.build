@@ -113,10 +113,17 @@ test_assert = executable('test_assert',
 # 测试也挂 nss_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
 # 而不是只测了回落路径。两者行为必须一致，测试要在两条路上都成立。
 test_config = executable('test_config',
-  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c',
+  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c',
   include_directories: inc,
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
+
+test_sock = executable('test_sock',
+  'tests/test_sock.c', 'src/svc/sock.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])
+
+test('sock', test_sock, suite: 'unit')
 
 test('state', test_state, suite: 'unit')
 test('config', test_config, suite: 'unit')
@@ -129,7 +136,8 @@ test_syntax = executable('test_syntax',
 test('syntax', test_syntax, suite: 'unit')
 
 test_control = executable('test_control',
-  'tests/test_control.c', 'src/svc/control.c', 'src/core/state.c',
+  'tests/test_control.c', 'src/svc/control.c', 'src/svc/sock.c',
+  'src/core/state.c',
   include_directories: inc,
   override_options: ['b_ndebug=true'])
 

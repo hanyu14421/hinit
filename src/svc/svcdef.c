@@ -146,6 +146,7 @@ void svc_prepare(service_t *s)
      * sock_open，所以这里必须是"还没有"，不能是 0 —— 0 是 stdin，
      * 会让 sock_open 误以为已经建好了。 */
     s->sock_fd  = -1;
+    s->sock_owned = 0;
     s->restarts = 0;
     s->next_ms  = 0;
     s->probe_ms = 0;
