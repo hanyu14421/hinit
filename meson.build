@@ -57,6 +57,7 @@ core_src = files(
   'src/core/cgroup.c',
   'src/core/state.c',
   'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c',
+  'src/svc/sock.c',
   'src/svc/sched.c', 'src/svc/pilot.c',
   'src/svc/control.c',
   'src/pid1/svcmgr.c',

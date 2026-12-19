@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -94,17 +95,62 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         }
     }
 
+    /* 激活 socket 的环境要在这里拼好：子进程 exec 用的是 envp，
+     * setenv 改的是 environ，两者不是一回事 —— 在子进程里 setenv 再 execvpe
+     * 等于白设。LISTEN_PID 只能等 fork 之后才知道，所以留一格占位、
+     * 由子进程原地改写（缓冲在同一份 COW 页里）。 */
+    char **ep = (char **)envp;
+    char lpid[32];
+    char lname[96];
+    if (o->listen_fd >= 0) {
+        size_t n = 0;
+        if (envp) while (envp[n]) n++;
+        ep = calloc(n + 4, sizeof *ep);
+        if (!ep) {
+            close(pfd[0]); close(pfd[1]);
+            if (op[0] >= 0) { close(op[0]); close(op[1]); }
+            return -ENOMEM;
+        }
+        for (size_t i = 0; i < n; i++) ep[i] = envp[i];
+        ep[n]     = (char *)"LISTEN_FDS=1";
+        snprintf(lname, sizeof lname, "LISTEN_FDNAMES=%s",
+                 o->listen_name ? o->listen_name : "hinit");
+        ep[n + 1] = lname;
+        ep[n + 2] = lpid;            /* 内容在子进程里填 */
+        ep[n + 3] = NULL;
+    }
+
     pid_t p = fork();
     if (p < 0) {
         int e = errno;
         close(pfd[0]); close(pfd[1]);
         if (op[0] >= 0) { close(op[0]); close(op[1]); }
+        free(ep == (char **)envp ? NULL : ep);
         return -e;
     }
 
     if (p == 0) {
         /* 子进程：这四步任何一步漏掉都会变成"服务收不到自己的子进程"。 */
         close(pfd[0]);
+
+        /* fd 3 要让给激活 socket。内部管道很可能正好占着 3
+         * （pipe2 拿的是最小空闲 fd），dup2 上去会把手握管道踩掉 ——
+         * 表现是"启动成功但父进程永远等不到握手"。先把它们挪到高位。 */
+        int hfd = pfd[1];
+        int ofd = (out_mode == PRIM_OUT_PIPE) ? op[1] : -1;
+        if (o->listen_fd >= 0) {
+            if (hfd == 3) { hfd = fcntl(3, F_DUPFD_CLOEXEC, 10); close(3); }
+            if (ofd == 3) { ofd = fcntl(3, F_DUPFD_CLOEXEC, 10); close(3); }
+            if (o->listen_fd != 3) {
+                if (dup2(o->listen_fd, 3) < 0) _exit(127);
+                close(o->listen_fd);
+            }
+            /* dup2 会清 FD_CLOEXEC；本来就是 3 的情况要自己清 */
+            (void)fcntl(3, F_SETFD, 0);
+            (void)snprintf(lpid, sizeof lpid, "LISTEN_PID=%d", (int)getpid());
+        }
+        const int hwr = (o->listen_fd >= 0) ? hfd : pfd[1];
+        const int outw = (o->listen_fd >= 0) ? ofd : op[1];
         /* 脱离终端。setsid 顺带让子进程成为新进程组的组长 ——
          * 没有 cgroup 时，降级路径靠 kill(-pid) 杀整组，所以这一条是承重的。
          * setsid 只在"调用者已是组长"时才失败，fork 出来不可能，兜底一次。 */
@@ -134,9 +180,9 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
          * 两个流接同一个写端 —— 同一 inode、同一写偏移，顺序天然保留。 */
         if (out_mode == PRIM_OUT_PIPE) {
             close(op[0]);
-            (void)dup2(op[1], STDOUT_FILENO);
-            (void)dup2(op[1], STDERR_FILENO);
-            if (op[1] > STDERR_FILENO) close(op[1]);
+            (void)dup2(outw, STDOUT_FILENO);
+            (void)dup2(outw, STDERR_FILENO);
+            if (outw > STDERR_FILENO) close(outw);
         } else if (out_mode == PRIM_OUT_NULL) {
             int dn = open("/dev/null", O_WRONLY);
             if (dn >= 0) {
@@ -152,7 +198,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
          * 因为配置文件已经声明了 run-as，运维会以为它生效了。 */
         int le = child_limits(o);
         if (le) {
-            (void)!write(pfd[1], &le, sizeof le);
+            (void)!write(hwr, &le, sizeof le);
             _exit(127);
         }
 
@@ -172,23 +218,24 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
          * 让 pilot 看见"启动失败"而不是"服务起来了但行为诡异"。 */
         if (wd && chdir(wd) < 0) {
             int ce = errno;
-            (void)!write(pfd[1], &ce, sizeof ce);
+            (void)!write(hwr, &ce, sizeof ce);
             _exit(127);
         }
 
         /* envp 为 NULL 才继承：有 envp 就彻底换掉环境。
          * 注意 execvpe 的 PATH 搜索用的是**调用者**的 PATH，不是 envp 里的 ——
          * 所以 command 写绝对路径才稳。 */
-        if (envp)
-            execvpe(argv[0], argv, envp);
+        if (envp || ep)
+            execvpe(argv[0], argv, ep ? ep : envp);
         else
             execvp(argv[0], argv);
         int e = errno;
-        (void)!write(pfd[1], &e, sizeof e);   /* 只有 exec 失败才走到这里 */
+        (void)!write(hwr, &e, sizeof e);   /* 只有 exec 失败才走到这里 */
         _exit(127);
     }
 
     /* 父进程：等握手。成功则读到 EOF（管道被 exec 关掉），失败则读到 errno。 */
+    free(ep == (char **)envp ? NULL : ep);
     close(pfd[1]);
     int e = 0;
     ssize_t n;

@@ -47,6 +47,12 @@ typedef struct {
     int         oom_adj;       /* /proc/self/oom_score_adj，-1000..1000 */
     long        nofile_soft;   /* -1 = 不变 */
     long        nofile_hard;   /* -1 = 跟 soft 一样 */
+
+    /* 激活 socket：>=0 时作为 fd 3 交给子进程，并追加 systemd 的三件套
+     * LISTEN_FDS / LISTEN_PID / LISTEN_FDNAMES。不这么做的话，
+     * 任何按 systemd 协议写的服务（nginx、多数网络守护进程）都拿不到它。 */
+    int         listen_fd;
+    const char *listen_name;   /* LISTEN_FDNAMES 的值，通常是服务名 */
 } spawn_opts_t;
 
 /* 顺序在子进程里是有意的：先设要特权的项（nice / oom / rlimit），

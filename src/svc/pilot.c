@@ -103,6 +103,8 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         .oom_adj   = s->oom_adj,
         .nofile_soft = s->nofile_soft,
         .nofile_hard = s->nofile_hard,
+        .listen_fd   = s->sock_fd,
+        .listen_name = s->name,
     };
 
     pid_t p = 0;

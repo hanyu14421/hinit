@@ -197,12 +197,14 @@ int control_render_status(const service_t *svcs, int n, char *out, size_t cap)
         APPEND("%s{\"name\":\"%s\",\"type\":\"%s\",\"state\":\"%s\","
                "\"desired\":\"%s\","
                "\"pid\":%d,\"restarts\":%u,\"fail\":\"%s\",\"settled\":%d,"
-               "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\"}",
+               "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\","
+               "\"sock\":\"%s\"}",
                i ? "," : "",
                s->name, type_name(s), state_name(s->cur),
                s->desired == D_UP ? "up" : "down",
                (int)s->pid, s->restarts, fail_name(s->fail), s->settled,
-               cause_name(s->stop_cause), iso_name(s), lims);
+               cause_name(s->stop_cause), iso_name(s), lims,
+               s->sock_path ? s->sock_path : "");
     }
     APPEND("]}\n");
 #undef APPEND
@@ -217,11 +219,13 @@ int control_render_one(const service_t *s, char *out, size_t cap)
         "{\"ok\":true,\"svc\":{\"name\":\"%s\",\"type\":\"%s\",\"state\":\"%s\","
         "\"desired\":\"%s\","
         "\"pid\":%d,\"restarts\":%u,\"fail\":\"%s\",\"settled\":%d,"
-        "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\"}}\n",
+        "\"cause\":\"%s\",\"iso\":\"%s\",\"limits\":\"%s\","
+        "\"sock\":\"%s\"}}\n",
         s->name, type_name(s), state_name(s->cur),
         s->desired == D_UP ? "up" : "down",
         (int)s->pid, s->restarts, fail_name(s->fail), s->settled,
-        cause_name(s->stop_cause), iso_name(s), lims);
+        cause_name(s->stop_cause), iso_name(s), lims,
+        s->sock_path ? s->sock_path : "");
     if (w < 0) return -EIO;
     if ((size_t)w >= cap) return -ENOSPC;
     return 0;

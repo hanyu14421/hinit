@@ -384,8 +384,26 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     if (!m || !m->svcs || m->n <= 0)
         return SVCMGR_ERROR;
 
-    for (int i = 0; i < m->n; i++)
+    for (int i = 0; i < m->n; i++) {
         svc_prepare(&m->svcs[i]);
+        /* 激活 socket 在这里建：早于第一个服务启动，晚于配置解析。
+         * 建不出来就不启动这个服务 —— 配了 socket-listen 却拿不到 fd 3，
+         * 服务起来第一件事就是 accept 一个不存在的 fd，报错还离现场很远。
+         * 静默降级（"没有 fd 3 也照跑"）比这个糟得多。 */
+        if (m->svcs[i].sock_path) {
+            const int sr = sock_open(&m->svcs[i]);
+            if (sr < 0) {
+                svc_log(&m->svcs[i], "socket-listen 失败（%s: %s），服务不启动",
+                        m->svcs[i].sock_path, strerror(-sr));
+                m->svcs[i].settled  = 1;
+                m->svcs[i].desired  = D_DOWN;
+            } else {
+                svc_log(&m->svcs[i], "socket-listen %s (fd %d, %04o)",
+                        m->svcs[i].sock_path, m->svcs[i].sock_fd,
+                        m->svcs[i].sock_mode);
+            }
+        }
+    }
 
     sigset_t mask;
     sigemptyset(&mask);
@@ -533,6 +551,12 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     }
 
     stop_all(m->svcs, m->n);
+
+    /* socket 最后删：停服务的过程中可能还有客户端在连，
+     * 早一步删掉等于把还没处理完的连接退回给客户端。
+     * 顺序是"先停服务，再摘入口"。 */
+    for (int i = 0; i < m->n; i++)
+        if (m->svcs[i].sock_path) sock_close(&m->svcs[i]);
 
     if (lfd >= 0) close(lfd);
     close(ep);

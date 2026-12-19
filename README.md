@@ -199,6 +199,9 @@ smooth-recovery 的服务不算重启（dinit 明确这一点），所以这一�
 | `oom-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
 | `rlimit-nofile` | `soft[:hard]`，只写一个则两者相同，`unlimited` 表示不限 |
 | `pid-file` | daemon 自己写的 pid 文件，`bgprocess` 用 |
+| `socket-listen` | 预开一个 AF_UNIX 监听 socket，路径写这里 |
+| `socket-permissions` | socket 文件的权限，八进制，默认 `0666` |
+| `socket-uid` / `socket-gid` | socket 文件属主，名字或数字 |
 | `chain-to` | 关机最后一步 exec 谁，全局只能一条 |
 
 `run-as` 只写用户时用它的主组。降权时会清空附加组 —— 只 `setuid` 不清组，
@@ -208,6 +211,32 @@ smooth-recovery 的服务不算重启（dinit 明确这一点），所以这一�
 进程组，组探测什么都看不到，服务会被判成"已经停了"而它其实还在跑。配了
 `pid-file` 之后，主进程退出时会读一次文件、`kill(pid,0)` 验活，验到才算服务还在。
 pid 会被系统复用，所以只信文件内容不算数 —— 每次都要验。
+
+`socket-listen` 让客户端在服务准备好 `accept` 之前就能连上：init 先把 socket
+`bind`+`listen` 好，再把 fd 以 **fd 3** 交给服务进程，同时设 `LISTEN_FDS=1`、
+`LISTEN_PID=<子进程 pid>`、`LISTEN_FDNAMES=<服务名>`（systemd 的 socket 激活协议）。
+内核的 backlog 替服务排队，服务起来慢慢 `accept` 就行，中间这段时间的连接不会丢。
+
+```ini
+type = process
+command = /usr/sbin/myd
+socket-listen = /run/myd.sock
+socket-permissions = 660
+socket-uid = myd
+```
+
+这个 socket **由 init 持有、跨服务重启复用** —— 服务崩了重拉，fd 4 还是同一个
+监听 socket（日志里 `socket-listen ... (fd 4, 0666)` 只出现一次），重启期间排队的
+连接原封不动交给新实例。如果把 socket 绑在服务生命周期上，重启就等于把入口摘掉，
+那这套机制存在的意义就没了。
+
+**这不是 socket activation。** 服务不会因为"有连接来了"才被拉起，拉起仍由
+`restart`/`depends-on`/`hinitctl start` 决定；`socket-listen` 只解决"入口先开、
+进程后到"。dinit 同样只做到这一步，这里对齐它。
+
+路径上限 107 字节（`sun_path` 是 108 含结尾 0），超了在解析期就报错，不等 `bind`。
+路径已存在时会先探活：不是 socket 直接 `-EEXIST` 报错**绝不删**；是 socket 但没人
+在听（`ECONNREFUSED`/`ENOENT`）才当残留 `unlink` 掉重建。
 
 `chain-to` 是关机最后一步：服务停干净、`svcmgr` 返回之后，`execv` 配置的那条路径，
 不再 `reboot(2)`。用来做 soft-reboot、kexec，或者把控制权交给下一个 init。
@@ -295,8 +324,12 @@ hinitctl halt
 
 服务文件的语法、依赖的语义、`.d` 目录、`internal`、`scripted`、`triggered` 都对齐 dinit 0.19+，可以直接搬大部分 dinit 服务描述。
 
-没做的：`socket-listen` 一类的 socket activation、`smooth-recovery`、`inittab` 兼容、
-每服务独立日志文件。
+`socket-listen`（含 `socket-permissions` / `socket-uid` / `socket-gid`）、
+`smooth-recovery`、`prepared-by`、`depends-soft` 也已对上。
+
+没做的：连接触发式的 socket activation（dinit 也不做）、`inittab` 兼容、
+每服务独立日志文件、`rlimit-*` 的通用形式（只做了 `rlimit-nofile`）、
+`ioprio`、`ready-notification`。
 
 ## 限制
 

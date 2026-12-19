@@ -1017,6 +1017,47 @@ static void t_more_keys(void)
     OK(cfg.svcs[0].dep_kind[0] == DT_SOFT);
     OK(cfg.svcs[0].dep_kind[1] == DT_PREPARED);
 
+    /* ---- socket-listen / socket-permissions / socket-uid ---- */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "socket-listen = /run/x.sock\nsocket-permissions = 660\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].sock_path == cfg.sockpath[0]);
+    OK(strcmp(cfg.svcs[0].sock_path, "/run/x.sock") == 0);
+    OK(cfg.svcs[0].sock_mode == 0660);
+
+    /* 默认 0666：和 dinit 一致。默认成 0600 会让"开箱即用"变成
+     * "非属主的客户端连不上"，而报错点在客户端那边，排查方向是错的。 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "socket-listen = /run/y.sock\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].sock_mode == 0666);
+
+    /* 权限必须是八进制：999 里没有合法的八进制位 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "socket-listen = /run/z.sock\nsocket-permissions = 999\n",
+                 err, sizeof err) == -EINVAL);
+
+    /* AF_UNIX 的 sun_path 是 108 字节含结尾 0，107 就该拒绝在解析期，
+     * 而不是等 bind 返回 ENAMETOOLONG —— 那时不知道是哪一行写的 */
+    char longpath[256];
+    snprintf(longpath, sizeof longpath, "/run/%0100d.sock", 7);
+    char body2[512];
+    snprintf(body2, sizeof body2,
+             "type = process\ncommand = /bin/true\nsocket-listen = %s\n", longpath);
+    OK(cfg_parse(&cfg, 0, "m", body2, err, sizeof err) == -EINVAL);
+
+    /* 数字 id 直接用；名字要查库，只给 uid 时 gid 跟着用户的主组走 */
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "socket-listen = /run/a.sock\n"
+                 "socket-uid = 1234\nsocket-gid = 5678\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].sock_uid == 1234);
+    OK(cfg.svcs[0].sock_gid == 5678);
+
+    OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
+                 "socket-listen = /run/b.sock\nsocket-uid = root\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].sock_uid == 0);
+    OK(cfg.svcs[0].sock_gid == 0);      /* root 的主组 */
+
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
     if (system(cmd) != 0) printf("SKIP  清理失败\n");

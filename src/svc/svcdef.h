@@ -214,10 +214,27 @@ typedef struct service {
      * 用户实例里 base 都没有，更谈不上"交给下一个"。 */
     const char *chain_to;
 
+    /* ---- 激活 socket ----
+     * dinit 的 socket-listen：由 init 先把 socket 建好并 listen，再作为 fd 3
+     * 连同 systemd 的 LISTEN_FDS/LISTEN_PID 环境交给服务。
+     *
+     * 它本身不是 socket activation（连接到来不会拉起服务）——
+     * 它保证的是"客户端在服务准备好 accept 之前就能连上"，
+     * 连接排在内核 backlog 里，服务起来后一次收走。dinit 文档也这么说。 */
+    const char *sock_path;
+    unsigned    sock_mode;          /* 八进制权限，默认 0666 */
+    uid_t       sock_uid;           /* (uid_t)-1 = 跟着 hinit 所有者的用户 */
+    gid_t       sock_gid;           /* (gid_t)-1 = 跟着用户的主组 */
+
     /* smooth-recovery：意外退出就地重拉，状态不变、依赖者不动。
      * 只对 process / bgprocess 有效；oneshot 没有"意外退出"这回事，
      * scripted 的重拉等于重跑脚本，语义上就是普通 restart。 */
     int smooth;
+
+    /* 运行期：激活 socket 的 fd。由 svcmgr 在启动时建好并一直持有 ——
+     * 服务重启时复用它，否则"排队中的连接"会随服务重启一起丢，
+     * 客户端看到的是一次莫名其妙的断开。-1 = 没有或没建。 */
+    int         sock_fd;
 
     /* 运行期：起过至少一次。prepared-by 靠它区分"首次启动"（准备工作还没做过，
      * 不用重做）和"重启"（准备工作必须重来）。 */
@@ -270,6 +287,12 @@ typedef struct service {
     stop_cause_t stop_cause;          /* 为什么在停（升级是"怎么停的"，不是新原因） */
 } service_t;
 
+/* 激活 socket：由 svcmgr 在建服务表之后建一次、退出时删一次。
+ * 失败要能被调用方看见 —— 配了 socket-listen 却拿不到 fd 3 的服务，
+ * 起来之后第一件事就是 accept 一个不存在的 fd。 */
+int  sock_open(service_t *s);
+void sock_close(service_t *s);
+
 const char *svc_id_backend(void);   /* "nss" 或 "file"，glibc 动态构建才有 NSS */
 void       svc_prepare(service_t *s);
 service_t *svc_find(service_t *svcs, int n, pid_t pid);
@@ -311,6 +334,7 @@ typedef struct {
     char  workdir[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  pidfile[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  chainto[CFG_MAX_ARG_LEN];
+    char  sockpath[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  befstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
     char *envp  [CFG_MAX_SERVICES][CFG_MAX_ENV + 4];   /* 默认 3 + 配置 8 + NULL */
 

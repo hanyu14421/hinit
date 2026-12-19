@@ -98,6 +98,31 @@ static int lookup_group(const char *name, gid_t *gid)
     }
     return -ENOENT;
 }
+/* socket-uid / socket-gid 的解析：数字直接用，名字查库。
+ * 数字不查 —— 一个还没创建的用户 id 也可以预先 chown，
+ * 这在装包时（用户由 postinst 建）是必需的。 */
+static int svc_lookup_id(const char *v, int is_uid, uid_t *uid, gid_t *gid)
+{
+    if (!v || !*v) return -EINVAL;
+
+    char *end = NULL;
+    const unsigned long n = strtoul(v, &end, 10);
+    if (end != v && *end == '\0') {
+        if (is_uid) *uid = (uid_t)n; else *gid = (gid_t)n;
+        if (!is_uid) return 0;
+        /* 数字 uid 拿不到主组，交给调用方决定（socket-gid 没写就保持 -1） */
+        return 0;
+    }
+    if (is_uid) {
+        uid_t u = 0; gid_t g = (gid_t)-1;
+        if (lookup_user(v, &u, &g) < 0) return -ENOENT;
+        *uid = u;
+        if (gid && *gid == (gid_t)-1) *gid = g;
+        return 0;
+    }
+    return lookup_group(v, gid);
+}
+
 
 /* 走的是哪条后端。启动时打一行 —— 和 cgroup 降级同一个原则：
  * "用了哪条路"必须能读出来，不能靠猜你这次编的是静态还是动态。 */
@@ -117,6 +142,10 @@ void svc_prepare(service_t *s)
     s->fail     = F_NONE;
     s->pid      = 0;
     s->status   = 0;
+    /* socket 由 svcmgr 持有、跨服务重启复用。prepare 之后紧接着就是
+     * sock_open，所以这里必须是"还没有"，不能是 0 —— 0 是 stdin，
+     * 会让 sock_open 误以为已经建好了。 */
+    s->sock_fd  = -1;
     s->restarts = 0;
     s->next_ms  = 0;
     s->probe_ms = 0;
@@ -411,6 +440,10 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
      * 把刚读进来的 run-as 悄悄清成"没配"。 */
     s->pid_file         = NULL;
     s->smooth           = 0;
+    s->sock_path        = NULL;
+    s->sock_mode        = 0666;      /* dinit 的默认值 */
+    s->sock_uid         = (uid_t)-1;
+    s->sock_gid         = (gid_t)-1;
     s->chain_to         = NULL;
     s->run_uid          = (uid_t)-1;
     s->run_gid          = (gid_t)-1;
@@ -628,6 +661,50 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             memcpy(cfg->chainto, v, strlen(v) + 1);
             s->chain_to = cfg->chainto;
+
+        } else if (!strcmp(k, "socket-listen")) {
+            if (strlen(v) >= CFG_MAX_ARG_LEN) {
+                perr(err, errlen, fname, lineno, "socket-listen 太长");
+                return -EINVAL;
+            }
+            /* AF_UNIX 的路径上限是 sun_path 的 108 字节，含结尾 0。
+             * 到这里才报，比等 bind 时返回 ENAMETOOLONG 好：
+             * 那时只知道"建不出来"，不知道是哪一行配置的。 */
+            if (strlen(v) >= 108) {
+                perr(err, errlen, fname, lineno,
+                     "socket-listen 路径超过 107 字节（AF_UNIX 上限）");
+                return -EINVAL;
+            }
+            memcpy(cfg->sockpath[idx], v, strlen(v) + 1);
+            s->sock_path = cfg->sockpath[idx];
+
+        } else if (!strcmp(k, "socket-permissions")) {
+            char *end = NULL;
+            const unsigned long m = strtoul(v, &end, 8);
+            if (end == v || *end != '\0' || m > 07777) {
+                perr(err, errlen, fname, lineno,
+                     "socket-permissions 要是八进制权限，如 660");
+                return -EINVAL;
+            }
+            s->sock_mode = (unsigned)m;
+
+        } else if (!strcmp(k, "socket-uid") || !strcmp(k, "socket-gid")) {
+            const int is_uid = !strcmp(k, "socket-uid");
+            uid_t u = (uid_t)-1;
+            gid_t g = (gid_t)-1;
+            if (svc_lookup_id(v, is_uid, &u, &g) < 0) {
+                perr(err, errlen, fname, lineno, "%s: 找不到 '%s'", k, v);
+                return -EINVAL;
+            }
+            if (is_uid) {
+                s->sock_uid = u;
+                /* 只给用户不给组：socket 的组取这个用户的主组。
+                 * 否则组会跟着 hinit 自己（通常是 root），
+                 * 而"属主是服务用户、组是 root"几乎从来不是想要的。 */
+                if (s->sock_gid == (gid_t)-1) s->sock_gid = g;
+            } else {
+                s->sock_gid = g;
+            }
 
         } else if (!strcmp(k, "term-signal")) {
             /* 名字而不是编号：SIGTERM 和 15 都能写，但 SIGRTMIN+3 这类
