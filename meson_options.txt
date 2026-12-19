@@ -2,3 +2,9 @@ option('static_binary',
   type: 'boolean',
   value: true,
   description: 'Build hinit-static (for initramfs / QEMU PID 1 testing)')
+
+option('std',
+  type: 'combo',
+  choices: ['auto', 'c23', 'c2x', 'c17'],
+  value: 'auto',
+  description: 'C 标准；auto = 按编译器支持从新到旧挑')

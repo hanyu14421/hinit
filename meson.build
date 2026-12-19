@@ -5,13 +5,33 @@ project('hinit', 'c',
     'buildtype=debugoptimized',
     'warning_level=2',        # -Wall -Wextra；不用 3，-Wpedantic 会和 _GNU_SOURCE 打架
     'werror=true',
-    'c_std=c2x',
+    'c_std=none',          # 标准由下面探测决定，不用 Meson 内置那一套
   ])
 
 cc = meson.get_compiler('c')
 
-# C23：`c_std=c2x` 已由 default_options 给定（gcc 11 只认 c2x，gcc 14+ 视为同一标准）。
-# 不再手动加 -std=，避免和 Meson 内置选项打架。
+# C 标准：从新到旧试，编译器认哪个就用哪个。
+#
+# 各家用词不一致：gcc 11 只认 -std=c2x，gcc 13+ 和 clang 16+ 认 -std=c23。
+# 写死任何一个都会在另一半上炸，所以问编译器而不是猜。用 -Dstd=c17 可以强制
+# 回到低标准验兼容性。
+_std_opt = get_option('std')
+_std_cands = (_std_opt == 'auto') \
+  ? ['-std=c23', '-std=c2x', '-std=c17'] \
+  : ['-std=' + _std_opt]
+
+_c_std_arg = ''
+foreach _cand : _std_cands
+  if _c_std_arg == '' and cc.has_argument(_cand)
+    _c_std_arg = _cand
+  endif
+endforeach
+if _c_std_arg == ''
+  error('编译器不支持 C17，无法构建')
+endif
+add_project_arguments(_c_std_arg, language: 'c')
+message('C 标准: ' + _c_std_arg)
+
 add_project_arguments('-D_GNU_SOURCE', language: 'c')
 
 

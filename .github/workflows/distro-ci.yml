@@ -1,0 +1,154 @@
+name: distro-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distro-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  distro:
+    name: ${{ matrix.distro }} / ${{ matrix.arch }} / ${{ matrix.libc }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: ubuntu,  image: "ubuntu:24.04",               arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
+          - { distro: ubuntu,  image: "ubuntu:24.04",               arch: aarch64, libc: glibc, static: false, runner: ubuntu-24.04-arm }
+          - { distro: arch,    image: "archlinux:base-devel",       arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
+          - { distro: alpine,  image: "alpine:edge",                arch: x86_64,  libc: musl,  static: true,  runner: ubuntu-24.04 }
+          - { distro: alpine,  image: "alpine:edge",                arch: aarch64, libc: musl,  static: true,  runner: ubuntu-24.04-arm }
+          - { distro: debian,  image: "debian:13",                  arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record requested source
+        run: |
+          mkdir -p evidence
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "runner_arch=$(uname -m)"
+            echo "target_libc=${{ matrix.libc }}"
+          } | tee evidence/environment.txt
+
+      - name: Start target container
+        run: |
+          set -eu
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          if [ "${{ matrix.arch }}" = x86_64 ]; then platform=linux/amd64; else platform=linux/arm64; fi
+          name="hinit-distro-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "DISTRO_CONTAINER=$name" >> "$GITHUB_ENV"
+          docker create --name "$name" --platform "$platform" --privileged \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            "${{ matrix.image }}" sh -c 'while :; do sleep 3600; done'
+          docker start "$name"
+
+      - name: Install build dependencies
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          set -eu
+          docker exec -e DISTRO="$DISTRO" "$DISTRO_CONTAINER" sh -euc '
+            case "$DISTRO" in
+              ubuntu|debian)
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update
+                apt-get install -y --no-install-recommends \
+                  build-essential clang meson ninja-build pkg-config python3 ca-certificates
+                ;;
+              alpine)
+                apk update
+                apk add build-base clang meson ninja bash coreutils linux-headers pkgconf python3
+                ;;
+              arch)
+                pacman -Syu --noconfirm --needed gcc clang meson ninja pkgconf python
+                ;;
+              *) echo "unsupported distro: $DISTRO" >&2; exit 2 ;;
+            esac
+            meson --version
+            ninja --version
+            gcc --version | head -1
+            clang --version | head -1
+          ' 2>&1 | tee evidence/install.log
+
+      - name: Build and test, both compilers, both buildtypes
+        env:
+          DISTRO: ${{ matrix.distro }}
+          ARCH: ${{ matrix.arch }}
+          STATIC: ${{ matrix.static }}
+        run: |
+          set -eu
+          docker exec -e ARCH="$ARCH" -e STATIC="$STATIC" "$DISTRO_CONTAINER" sh -euc '
+            test "$(uname -m)" = "$ARCH"
+
+            run_one() {
+              cc="$1"; bt="$2"
+              dir="bdir/$cc-$bt"
+              echo "::group::$cc / $bt"
+              if [ "$cc" = gcc ]; then
+                export CC=gcc; unset AR RANLIB
+              else
+                export CC=clang
+                command -v llvm-ar >/dev/null 2>&1 && export AR=llvm-ar RANLIB=llvm-ranlib
+              fi
+
+              if [ "$bt" = release ]; then
+                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true
+              else
+                meson setup "$dir" --buildtype=debug -Dwerror=true
+              fi
+              meson compile -C "$dir" -j2
+              meson test -C "$dir" --print-errorlogs --num-processes 2
+              echo "::endgroup::"
+            }
+
+            # 标准由 meson 自动探测（-Dstd=auto），这里不钉死 ——
+            # 发行版自带的编译器支持到哪，就该编到哪。
+            run_one gcc debug
+            run_one gcc release
+            run_one clang debug
+            run_one clang release
+          ' 2>&1 | tee "evidence/$DISTRO-$ARCH-build.log"
+
+      - name: Verify static binary
+        if: matrix.static
+        run: |
+          set -eu
+          docker exec "$DISTRO_CONTAINER" sh -euc '
+            bin="$(find bdir -type f -name hinit-static -perm -u+x | head -1)"
+            test -n "$bin"
+            echo "checking $bin"
+            if readelf -l "$bin" | grep -q INTERP; then
+              echo "期望静态二进制，却有解释器：" >&2
+              readelf -l "$bin" | grep -A1 INTERP >&2
+              exit 1
+            fi
+            echo "static: no PT_INTERP"
+          ' 2>&1 | tee evidence/static.log
+
+      - name: Clean container
+        if: always()
+        run: |
+          if [ -n "${DISTRO_CONTAINER:-}" ]; then
+            docker rm -f "$DISTRO_CONTAINER" || true
+          fi
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: distro-${{ matrix.distro }}-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: warn
