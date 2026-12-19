@@ -312,8 +312,10 @@ jobs:
             ln -sf /bin/busybox "$root/bin/$x"
           done
           # chain-to：关机最后一步 exec 这个脚本，它打印标记后自己关机。
-          # 断言点在 Boot 步骤里 —— 日志里出现 chained: 就说明 PID 1 真的换人了。
-          printf '#!/bin/sh\necho "chained: pid1=$(cat /proc/1/comm)"\npoweroff -f\n' \
+          # 断言用 $$ 而不是 /proc/1/comm —— comm 是内核从 execve 的文件名推的，
+          # 走 shebang 时不同 busybox 版本给出的值不一样（本地 sh、runner 上 chain），
+          # 拿它当证据等于把版本差异当功能回归。$$=1 才是"我就是 PID 1"。
+          printf '#!/bin/sh\necho "chained: pid1=$$ comm=$(cat /proc/1/comm)"\npoweroff -f\n' \
             > "$root/bin/chain"
           chmod +x "$root/bin/chain"
           printf 'type = process\ncommand = /bin/sh -c "pwd; sleep 60"\nworking-dir = /tmp\nchain-to = /bin/chain\n' \
@@ -340,7 +342,7 @@ jobs:
           grep -q "loaded 1 services" boot.log
           grep -q "run-as 后端: file" boot.log   # 静态构建不该把 NSS 编进去
           grep -q "chain-to: /bin/chain" boot.log
-          grep -q "chained: pid1=sh" boot.log   # exec 成功 = /proc/1/comm 不再是 hinit
+          grep -q "chained: pid1=1 " boot.log   # $$=1 = 这个脚本就是 PID 1
           grep -qE "Power down|shutting down" boot.log
 
       - name: Keep boot log
