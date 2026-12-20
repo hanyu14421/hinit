@@ -381,6 +381,17 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                         moved++;
                         break;
                     }
+                    /* 主进程早就走了，而剩下那些不是我们的子进程 —— 没有人会
+                     * 送 SIGCHLD 过来，只能在这里自己收尾。不收的话，宽限期
+                     * 一到就重发一次 SIGKILL，服务永远停在 stopping（CI 上
+                     * 一个 job 的日志里能看到 7 行 "stop timeout -> SIGKILL"）。
+                     * 配了 signal-process-only 时判据只看主进程，后代归服务。 */
+                    if (s->sig_proc_only) {
+                        svc_log(s, "descendants left running (signal-process-only)");
+                        pilot_stop_settle(s);
+                        moved++;
+                        break;
+                    }
                 }
 
                 /* 宽限期到就补 SIGKILL。deadline 往后推 1s 是为了等收尸，

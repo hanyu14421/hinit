@@ -312,6 +312,26 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
 
+### C8. STOPPING 落 DOWN 只能有一个出口
+
+`pilot_stop_settle()` 是唯一出口，两处调用：主进程收尸（`pilot_on_exit`）和
+协调循环的轮询分支（`sched.c`）。后者存在的理由是「主进程早就走了、没有人会
+给我们送 SIGCHLD」—— `bgprocess` 的子孙不是 hinit 的子进程。
+
+这条是 distro-ci 上一个 job 教出来的：那边的 `setsid` 没让 `sleep` 逃出进程组，
+`pilot_on_exit` 走了「组里还有人」分支，于是 `pid-file` 从来没被读过，
+`daemon_pid` 一直是 0。停止时没有目标可发，宽限期一到就重发一次 SIGKILL，
+日志里七行 `stop timeout -> SIGKILL`，状态永远停在 `stopping`。两个修法缺一不可：
+
+1. **`pid-file` 在 `pilot_on_exit` 里提前读。** 「组里还有人」和「真身还活着」
+   两条分支都要用它；只放在后一条里读，前者命中时 `daemon_pid` 就是 0。
+2. **轮询分支自己收尾。** 配了 `signal-process-only` 时停止判据只看主进程，
+   主进程已经没了就该落 DOWN（日志带 `descendants left running`），
+   而不是无限等一个不会来的 SIGCHLD。
+
+本地和 ci 都是绿的，只有 distro-ci 红 —— 差别就在 `setsid` 是否真的让子进程
+逃出组。所以第 9 组测试**故意不用 `setsid`**：真身留在组里，钉住这条最难的路径。
+
 ### C6. `stop-command` 在 process/bgprocess 上「代替」发信号
 
 dinit 原话是 `instead of signalling the service process` —— 不是「发完信号再跑一下脚本」。

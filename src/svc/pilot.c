@@ -449,6 +449,33 @@ int pilot_recover(service_t *s, uint64_t now)
     return spawn_now(s, now, 1);
 }
 
+/* STOPPING 落 DOWN 的唯一出口。两处调用它：主进程收尸（pilot_on_exit）、
+ * 协调循环的轮询分支（sched.c）。后者是"主进程早就走了、没有人会给我们
+ * 送 SIGCHLD"的那条路 —— bgprocess 的子孙不是我们的子进程。
+ * 写成两份的话，改一处漏一处，而漏掉的那份就是一个永远停在 stopping 的服务。 */
+void pilot_stop_settle(service_t *s)
+{
+    const stop_cause_t cause = s->stop_cause;
+    (void)state_go(&s->cur, W_STOPPED);
+    console_release_done(s);
+    s->daemon_pid = 0;
+    s->stop_deadline_ms = 0;
+    /* stop_cause 不清：DOWN 状态下它表示"上次为什么停的"，
+     * 下一次 pilot_start 才清。和 dinit 的 stop_reason 一样 ——
+     * "它停了"和"它怎么停的"是两个问题，后者查不到就没法排查。 */
+    if (s->cg_ok) {
+        /* 笼子已经空了，拆掉。拆不掉不是错误（可能是别的进程还在退），
+         * 但目录留着会让下次 cgroup_open 走"清空重建"路径，仍然正确。 */
+        if (cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
+    }
+    /* 降级档的停止日志必须带尾巴：这条"stopped"和 cgroup 档的"stopped"
+     * 不是同一句话，读日志的人有权知道差别。 */
+    svc_log(s, "%s%s",
+            cause == SC_ESCALATED   ? "stopped (SIGKILL after timeout)" :
+            cause == SC_DEPFAIL     ? "stopped (hard dependency lost)"   : "stopped",
+            iso_tail(s));
+}
+
 void pilot_on_exit(service_t *s, int status, uint64_t now)
 {
     s->status = status;
@@ -477,6 +504,12 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         return;
     }
 
+    /* pid-file 先读一次：下面两条"主进程没了但服务还在"的分支都要用它。
+     * 只放在后一条里读的话，组里恰好还有活口时 daemon_pid 永远是 0 ——
+     * 之后停止时就没有目标可发，服务停在 STOPPING 里反复 SIGKILL 一个空集合。 */
+    if (s->cur == S_UP && s->type == ST_BGPROCESS && s->pid_file)
+        (void)pilot_read_pidfile(s);
+
     /* bgprocess：主进程只是发射架。它退了、组里还有人，服务就还在跑。
      * 必须在 settle_group 之前拦下 —— 那一步会把组里的孙子当成"主进程
      * 留下的孤儿"杀掉，正好把 bgprocess 要守护的对象一个个清空。 */
@@ -490,8 +523,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
     }
     /* 组里没人了，但配了 pid-file 就再确认一次：daemon 可能 setsid 过两次，
      * 彻底脱离了这个进程组。读文件失败（没写、写坏、pid 已死）就当它真结束了。 */
-    if (s->cur == S_UP && s->type == ST_BGPROCESS && s->pid_file &&
-        pilot_read_pidfile(s) == 0) {
+    if (s->cur == S_UP && s->type == ST_BGPROCESS && s->daemon_pid > 0) {
         s->probe_ms = now + PILOT_PROBE_MS;
         console_release_start(s);
         svc_log(s, "main exited, pid-file says %d alive", (int)s->daemon_pid);
@@ -554,25 +586,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
              * 必须说出来，不能让日志看起来像干净停止。 */
             svc_log(s, "stopped, descendants left running (signal-process-only)");
         }
-        const stop_cause_t cause = s->stop_cause;
-        (void)state_go(&s->cur, W_STOPPED);
-        console_release_done(s);
-        s->daemon_pid = 0;
-        s->stop_deadline_ms = 0;
-        /* stop_cause 不清：DOWN 状态下它表示"上次为什么停的"，
-         * 下一次 pilot_start 才清。和 dinit 的 stop_reason 一样 ——
-         * "它停了"和"它怎么停的"是两个问题，后者查不到就没法排查。 */
-        if (s->cg_ok) {
-            /* 笼子已经空了，拆掉。拆不掉不是错误（可能是别的进程还在退），
-             * 但目录留着会让下次 cgroup_open 走"清空重建"路径，仍然正确。 */
-            if (cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
-        }
-        /* 降级档的停止日志必须带尾巴：这条"stopped"和 cgroup 档的"stopped"
-         * 不是同一句话，读日志的人有权知道差别。 */
-        svc_log(s, "%s%s",
-                cause == SC_ESCALATED   ? "stopped (SIGKILL after timeout)" :
-                cause == SC_DEPFAIL     ? "stopped (hard dependency lost)"   : "stopped",
-                iso_tail(s));
+        pilot_stop_settle(s);
         return;
     }
 

@@ -485,6 +485,70 @@ try:
 except subprocess.TimeoutExpired:
     p8.kill()
 
+# 9) 真身留在进程组里（setsid 没成功的机器/实现）。
+#
+#    distro-ci 上第 7 组红过：那边 setsid 没让 sleep 逃出组，于是
+#    pilot_on_exit 走的是"组里还有人"分支，从来没读过 pid-file，
+#    daemon_pid 一直是 0 —— 停止时没有目标可发，宽限期一到就重发一次
+#    SIGKILL，日志里七行 "stop timeout -> SIGKILL"，状态永远 stopping。
+#    这条钉的就是"组里有活口时也要先读 pid-file"。
+gcfg = os.path.join(tmp, "gcfg")
+os.makedirs(gcfg)
+gp = os.path.join(tmp, "g.pid")
+with open(os.path.join(gcfg, "f.conf"), "w") as f:
+    f.write('type = bgprocess\nsignal-process-only\nstop-timeout = 2\n'
+            'pid-file = %s\n'
+            'command = /bin/sh -c "sleep 300 & echo $! > %s; exit 0"\n'
+            % (gp, gp))
+gsock = os.path.join(tmp, "g.sock")
+os.makedirs(os.path.join(tmp, "glog"), exist_ok=True)
+env9 = dict(os.environ, HINIT_DIR=gcfg, HINIT_SOCK=gsock,
+            HINIT_LOG_DIR=os.path.join(tmp, "glog"), HINIT_NO_CGROUP="1")
+err9 = open(os.path.join(tmp, "glog", "hinit.err"), "w")
+p9 = subprocess.Popen([HINIT, "--container"], env=env9,
+                      stdout=subprocess.DEVNULL, stderr=err9,
+                      start_new_session=True)
+for _ in range(300):
+    if connectable(gsock):
+        break
+    time.sleep(0.02)
+
+def ctl9(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env9, HINIT_SOCK=gsock),
+                          capture_output=True, text=True, timeout=20)
+
+gf = read_pid(gp)
+ok(gf > 0, "组内真身 pid 读到了（%d）" % gf)
+time.sleep(0.4)
+ok('"state":"up"' in ctl9("status", "f").stdout, "组里有活口 = up")
+ok(ctl9("stop", "f").returncode == 0, "stop f 返回成功")
+gkilled = False
+for _ in range(160):
+    if not alive(gf):
+        gkilled = True
+        break
+    time.sleep(0.05)
+ok(gkilled, "组内真身也被停掉（组里有活口时 pid-file 照样读了）")
+ok('"state":"down"' in ctl9("status", "f").stdout, "f 落到 down（不再卡在 stopping）")
+if not gkilled:
+    err9.flush()
+    try:
+        with open(os.path.join(tmp, "glog", "hinit.err")) as f:
+            print("---- hinit 日志 ----")
+            print(f.read()[-1500:])
+    except OSError:
+        pass
+try:
+    os.kill(gf, signal.SIGKILL)
+except OSError:
+    pass
+p9.terminate()
+try:
+    p9.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p9.kill()
+
 for pid in (pa, pb):
     try:
         os.kill(pid, signal.SIGKILL)
