@@ -573,6 +573,47 @@ jobs:
           sudo grep "没有 pid namespace 的 1 号身份" /tmp/chroot.log > /dev/null \
             || { echo "::error::退出语义没讲清楚"; exit 1; }
 
+      # run-as 从进仓库到现在只测过"后端选对了"（run-as 后端: nss|file 那行），
+      # 从没测过 setuid 真的生效。README 自己写着"配置里写了 run-as 却还在 root
+      # 下跑是最糟的结果" —— 而这个最糟的结果一次都没被反向验证过。
+      # 两个构建各跑一次：动态走 NSS，静态走 file。fill_groups_local() 只在
+      # 静态/musl 分支编译，在这之前没有任何运行时覆盖。
+      # 判据不读 hinit 自己的日志，读服务进程眼里的 id(1)：日志说降了不算。
+      - name: run-as 必须真的降权（两个后端各一次）
+        run: |
+          probe() {
+            bin="$1"; d="$2"
+            rm -rf "$d"; mkdir -p "$d/etc/hinit.d"; chmod 777 "$d"
+            printf 'type = oneshot\ncommand = /bin/sh -c "id -u > %s/id; id -G >> %s/id; id -un >> %s/id"\nrun-as = nobody\n' \
+              "$d" "$d" "$d" > "$d/etc/hinit.d/probe.conf"
+            set +e
+            sudo env HINIT_CTL_PATH="$d/h.sock" HINIT_LOG_DIR="$d/log" \
+              /usr/bin/timeout 8 "$bin" --container > "$d/out" 2>&1
+            set -e
+            sudo cat "$d/out"
+            echo "--- 服务进程自己看到的身份"
+            cat "$d/id"
+            test "$(head -1 "$d/id")" = "65534" \
+              || { echo "::error::$bin: run-as 没生效，服务是以 $(head -1 "$d/id") 跑的"; exit 1; }
+            grep -qx "nobody" "$d/id" \
+              || { echo "::error::$bin: id -un 不是 nobody"; exit 1; }
+          }
+          probe ./build/hinit dyn
+          probe ./build/hinit-static stat
+
+          # 找不到的用户必须让服务起不来。悄悄以 root 跑是这条最坏的失败形态：
+          # 配置里写了降权、实际没降，而且没有任何人会发现。
+          rm -rf /tmp/rasbad && mkdir -p /tmp/rasbad/etc/hinit.d
+          printf 'type = oneshot\ncommand = /bin/true\nrun-as = no_such_user_9f3\n' \
+            > /tmp/rasbad/etc/hinit.d/bad.conf
+          set +e
+          sudo env HINIT_CTL_PATH=/tmp/rasbad/h.sock HINIT_LOG_DIR=/tmp/rasbad/log \
+            /usr/bin/timeout 8 ./build/hinit --container > /tmp/rasbad/out 2>&1
+          set -e
+          sudo cat /tmp/rasbad/out
+          sudo grep -q "run-as 在 /etc/passwd 里找不到" /tmp/rasbad/out \
+            || { echo "::error::run-as 指向不存在的用户时没有拒绝启动"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝
