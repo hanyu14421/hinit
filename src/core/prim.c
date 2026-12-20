@@ -379,7 +379,11 @@ int prim_read_file(const char *path, char *buf, size_t cap)
 
 int prim_write_str(const char *path, const char *s)
 {
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    /* 带 O_CREAT：这个函数原来只能覆写已存在的文件，写一个新路径直接
+     * ENOENT —— 而返回值是 -errno、调用方又常常只看 != 0，于是"写了个
+     * 不存在的文件"和一千万种其他失败长得一模一样。procfs/sysfs 会忽略
+     * O_CREAT，对它们没有影响。 */
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -errno;
     size_t len = strlen(s), off = 0;
     while (off < len) {

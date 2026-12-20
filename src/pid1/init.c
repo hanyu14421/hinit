@@ -15,31 +15,27 @@
 #include <unistd.h>
 
 /*
- * /proc/self/status 的 NSpid 有几个数：1 个 = 初始 pid namespace（裸机），
- * 2 个以上 = 在子 namespace 里（容器）。这是用户态唯一能直接读到的
- * "我在不在 init_pid_ns 里"的证据，不用 mount 任何东西。
+ * 在不在子 pid namespace 里，靠 /proc/self/ns/pid 的 inode 判断。
  *
- * 为什么非要分：裸机上 PID 1 退出等于内核 panic，而容器里 PID 1 退出
- * 正是 reboot 该做的事。同一个 SIGHUP，两种活法。
+ * 根 pid namespace 的 inode 从内核 3.8 起是硬编码的 0xEFFFFFFC
+ * （PROC_PID_INIT_INO），不进它就是在子 namespace 里。systemd 的
+ * running_in_pidns() 用的就是这一条，是它几条判据里的最后一道兜底。
+ *
+ * 之前这里数的是 /proc/self/status 的 NSpid 有几个数字块，那是错的：
+ * NSpid 列的是"从最外层到当前 namespace"每一层的 pid，只有当 procfs
+ * 是宿主挂进来的时候才会出现多层。容器自己 mount 了 /proc（Droidspaces
+ * 就是这样）时它只有一个值，和裸机一模一样 —— 实测 NSpid: 3，被判成裸机，
+ * 容器分支整个没执行，而 CI 是绿的。
+ *
+ * 为什么非要分：裸机上 PID 1 退出等于内核 panic，容器里 PID 1 退出正是
+ * reboot 该做的事；裸机上要 umount 全部非根文件系统，容器里一件都不该卸。
  */
 static int in_child_pidns(void)
 {
-    FILE *f = fopen("/proc/self/status", "re");
-    if (!f) return 0;
-    char line[256];
-    int n = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "NSpid:", 6) != 0) continue;
-        int prev_digit = 0;
-        for (const char *p = line + 6; *p != '\0'; p++) {
-            const int is_digit = (*p >= '0' && *p <= '9');
-            if (is_digit && !prev_digit) n++;
-            prev_digit = is_digit;
-        }
-        break;
-    }
-    fclose(f);
-    return n > 1;
+    struct stat st;
+    if (stat("/proc/self/ns/pid", &st) < 0)
+        return 0;
+    return (unsigned long)st.st_ino != 0xEFFFFFFCUL;
 }
 
 static int count_procs(void)
