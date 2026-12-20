@@ -375,6 +375,26 @@ static int ctl_fill(ctl_conn_t *c)
 /* 一条完整请求的处理与回包。写回是尽力而为：对端不读、缓冲区满
  * （EAGAIN）就直接放弃 —— 单线程的 init 不能为了把一段 JSON 塞进
  * 一个不读的 socket 而原地打转。 */
+/* 控制面 reload 和裸机 SIGHUP 走同一段：重读配置目录、接管新服务表。
+ * 成功返回 0 并把统计写进 rep；失败返回 -1，失败时服务表一个字不动。 */
+static int do_reload(svcmgr_t *m, reload_report_t *rep, char *err, size_t errsz)
+{
+    if (!m->cfg) {
+        snprintf(err, errsz, "服务表不是从配置目录读来的，无法 reload");
+        return -1;
+    }
+    if (svc_reload(m->cfg, m->cfg_dir, rep, err, errsz) != 0)
+        return -1;
+    if (rep->warn > 0)
+        fprintf(stderr, "[init] warn: %d 条目录依赖找不到，已忽略\n", rep->warn);
+    m->svcs = m->cfg->svcs;
+    m->n    = m->cfg->n;
+    if (rep->reclaimed)
+        fprintf(stderr, "[svcmgr] reload: 回收 %d 个停干净的槽，剩 %d/%d\n",
+                rep->reclaimed, m->n, CFG_MAX_SERVICES);
+    return 0;
+}
+
 static void ctl_handle(int cfd, const char *req, svcmgr_t *m, uint64_t now,
                        svcmgr_exit_t *exit_req)
 {
@@ -395,27 +415,14 @@ static void ctl_handle(int cfd, const char *req, svcmgr_t *m, uint64_t now,
     }
 
     if (q.cmd == CTL_CMD_RELOAD) {
-        if (!m->cfg) {
+        char e[220] = "";
+        reload_report_t rep;
+        if (do_reload(m, &rep, e, sizeof e) == 0)
             snprintf(out, sizeof out,
-                     "{\"ok\":false,\"error\":\"服务表不是从配置目录读来的，无法 reload\"}\n");
-        } else {
-            char e[220] = "";
-            reload_report_t rep;
-            if (svc_reload(m->cfg, m->cfg_dir, &rep, e, sizeof e) == 0) {
-                if (rep.warn > 0)
-                    fprintf(stderr, "[init] warn: %d 条目录依赖找不到，已忽略\n", rep.warn);
-                m->svcs = m->cfg->svcs;
-                m->n    = m->cfg->n;
-                snprintf(out, sizeof out,
-                         "{\"ok\":true,\"n\":%d,\"added\":%d,\"changed\":%d,\"removed\":%d}\n",
-                         m->n, rep.added, rep.changed, rep.removed);
-            if (rep.reclaimed)
-                fprintf(stderr, "[svcmgr] reload: 回收 %d 个停干净的槽，剩 %d/%d\n",
-                        rep.reclaimed, m->n, CFG_MAX_SERVICES);
-            } else {
-                snprintf(out, sizeof out, "{\"ok\":false,\"error\":\"%s\"}\n", e);
-            }
-        }
+                     "{\"ok\":true,\"n\":%d,\"added\":%d,\"changed\":%d,\"removed\":%d}\n",
+                     m->n, rep.added, rep.changed, rep.removed);
+        else
+            snprintf(out, sizeof out, "{\"ok\":false,\"error\":\"%s\"}\n", e);
         write_all(cfd, out, strlen(out));
         return;
     }
@@ -703,12 +710,32 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                     stop = 1;
                     result = m->is_user ? SVCMGR_STOP : SVCMGR_REBOOT;
                 } else if (si.ssi_signo == SIGHUP) {
-                    /* 子 pid namespace 里的 PID 1 收到 SIGHUP 只有一个来源：
-                     * reboot(2) 被内核降级了。裸机上的 SIGHUP 是"重启"的通用
-                     * 约定（sysvinit 同），退还是真 reboot 由 init.c 看 NSpid
-                     * 决定 —— 这层只表达"有人要我重启"。 */
-                    stop = 1;
-                    result = m->is_user ? SVCMGR_STOP : SVCMGR_REBOOT_NS;
+                    /* SIGHUP 一共有三种意思，按宿主分。
+                     *
+                     * systemd 只认第一种，靠的是"reboot 之前 PID 1 已经 reexec
+                     * 成 systemd-shutdown，那个进程不设 handler"——它自己从概率
+                     * 上躲开了后两种。我们单进程没有那次 reexec，只能显式分。 */
+                    if (m->is_user) {
+                        /* 用户实例：终端挂断，人想的是"别跑了" */
+                        stop = 1;
+                        result = SVCMGR_STOP;
+                    } else if (m->in_child_pidns) {
+                        /* 子 pid namespace：reboot(2) 被内核降级成发给 init 的
+                         * SIGHUP（reboot_pid_ns 用 SEND_SIG_PRIV 发，绕过
+                         * sigprocmask —— 屏蔽只是让我们有机会处理它，不是躲开它） */
+                        stop = 1;
+                        result = SVCMGR_REBOOT_NS;
+                    } else {
+                        /* 裸机：SIGHUP 是 reload，不是重启。sysvinit 用它重读
+                         * inittab，systemd 用它重载配置。当成重启是劫持。 */
+                        char e[200] = "";
+                        reload_report_t rr;
+                        const int ok = do_reload(m, &rr, e, sizeof e) == 0;
+                        fprintf(stderr, "[init] SIGHUP: reload %s%s%s\n",
+                                ok ? "ok" : "failed", ok ? "" : ": ", ok ? "" : e);
+                        /* 不用另外标脏：循环末尾每轮都 reconcile + out_register，
+                         * 新表下一轮自然生效。 */
+                    }
                 } else {
                     stop = 1;
                     result = SVCMGR_STOP;

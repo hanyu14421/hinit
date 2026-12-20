@@ -40,6 +40,9 @@ typedef struct {
      * 同一个 svcmgr，跑在用户会话里：不是 PID 1、不碰 mount、不关机。
      * 路径必须能改，否则一个用户实例会和系统实例抢 /run/hinit.sock。 */
     int          is_user;
+    /* 由调用方填：自己在不在子 pid namespace 里。只有它能区分
+     * "SIGHUP 是内核把 reboot(2) 降级了"和"裸机上有人 kill -HUP 1"。 */
+    int          in_child_pidns;
     const char  *sock_path;   /* NULL = 用 HINIT_CTL_PATH */
     const char  *log_dir;     /* NULL = 用 HINIT_LOG_DIR */
     const char  *log_path;    /* NULL = 用 HINIT_LOG_PATH */

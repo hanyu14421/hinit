@@ -195,7 +195,8 @@ int init_main(void)
 
     svcmgr_t m = { .svcs = svcs, .n = n, .demo_sec = demo,
                    .cfg = have_cfg ? &cfg : NULL,
-                   .cfg_dir = cdir };
+                   .cfg_dir = cdir,
+                   .in_child_pidns = in_child_pidns() };
     const svcmgr_exit_t r = svcmgr_run(&m);
     fprintf(stderr, "[init] svcmgr exited (%d), shutting down\n", (int)r);
 
@@ -207,7 +208,32 @@ int init_main(void)
      * 裸机上（NSpid 只有一个数）不能退：PID 1 退出 = 内核 panic。那种 SIGHUP
      * 是"重启"的通用约定，落到下面的 RB_AUTOBOOT。 */
     if (r == SVCMGR_REBOOT_NS && in_child_pidns()) {
-        fprintf(stderr, "[init] namespace reboot: 服务已停，退出等容器重拉\n");
+        /* 容器里 reboot 的协议，systemd 在 src/shutdown/shutdown.c 里说得很直白：
+         *   "For reboots we stick to reboot(), since that is how the container
+         *    manager learns that a reboot was requested."
+         * 容器管理器靠 init 的死法区分两件事：被信号杀死 = 重启，正常退出 = 关机。
+         * （systemd 对 poweroff/halt 就是直接 return arg_exit_code，不调 reboot()。）
+         *
+         * 所以这里不能 _exit(0) —— 那在 LXC 里是关机。必须真的调 reboot(2)，
+         * 让内核按 namespace 语义再发一个 SIGHUP 回来，然后按默认动作死掉。
+         *
+         * 而我们刚才是靠屏蔽 SIGHUP 才活到这一步的，得先把这层保护主动拆掉：
+         * 恢复 SIG_DFL、解除屏蔽。systemd 是靠 PID 1 reexec 成 systemd-shutdown
+         * 顺带丢掉 handler 做到同一件事 —— 我们单进程没有那次 reexec，只能自己拆。 */
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof dfl);
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        (void)sigaction(SIGHUP, &dfl, NULL);
+        sigset_t un;
+        sigemptyset(&un);
+        sigaddset(&un, SIGHUP);
+        (void)sigprocmask(SIG_UNBLOCK, &un, NULL);
+        sync();
+        (void)reboot(RB_AUTOBOOT);
+        /* 走到这里说明内核没有降级（我们其实不在子 namespace 里），
+         * 或者 reboot 被拒。不管哪种，服务已经停完，退出把控制权交回去。 */
+        fprintf(stderr, "[init] namespace reboot: reboot(2) 返回了，退出兜底\n");
         _exit(0);
     }
 
