@@ -530,6 +530,23 @@ jobs:
           grep "全程禁用 cgroup" /tmp/proctmoe.log > /dev/null \
             || { echo "::error::不可信却没禁 cgroup"; exit 1; }
 
+      # tmoe 的 chroot 分支里 --mount-proc 是跟 --pid 一起给的（SHARE_PROC 默认 true），
+      # 漏了它，/proc 就还是宿主那份：getpid()==1 但 /proc/self 指着宿主 pid。
+      # hinit 必须拒绝当 PID 1，而且要说清差在哪 —— 这条路径以前没有测试。
+      - name: unshare --pid 漏了 --mount-proc 时必须拒绝并给出 hint
+        run: |
+          set +e
+          out=$(sudo unshare -p -f ./build/hinit 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          echo "rc=$rc"
+          [ "$rc" = "1" ] || { echo "::error::漏 --mount-proc 时应 exit 1，实得 $rc"; exit 1; }
+          case "$out" in
+            *"--mount-proc"*) echo "hint 到位 ✓" ;;
+            *) echo "::error::拒绝了但没说怎么修"; exit 1 ;;
+          esac
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝

@@ -50,7 +50,13 @@ int main(int argc, char **argv)
      * 说明 /proc 被换掉了，这时 namespace、cgroup 全是假信息，宁可不当这个
      * init —— 在假 /proc 上做关机流程，prim_kill(-1) 打中的是谁完全不可知。 */
     if (getpid() == 1 && !proc_is_trustworthy()) {
-        fprintf(stderr, "[hinit] fatal: getpid()==1 但 /proc 不自洽，拒绝当 PID 1\n");
+        fprintf(stderr, "[hinit] fatal: getpid()==1 但 /proc 不可信（%s），拒绝当 PID 1\n",
+                proc_untrusted_reason());
+        /* 最常见的成因：unshare --pid --fork 进了新 pid namespace，却没带
+         * --mount-proc。/proc 还是宿主那一份 —— 里面的 /proc/self 指向宿主
+         * 侧的 pid，跟这里的 1 对不上。那种情况下 hinit 看到的每个服务 pid
+         * 都是宿主 pid，kill(-1) 打中的也是宿主进程，所以只能拒绝。 */
+        fprintf(stderr, "[hinit] hint: 用 unshare --pid 进来的话，检查是否漏了 --mount-proc\n");
         return 1;
     }
     if (getpid() == 1)
