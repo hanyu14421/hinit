@@ -67,30 +67,50 @@ static int in_child_pidns(void)
  */
 int proc_is_trustworthy(void)
 {
-    /* 三条，缺一不可。前两条能伪造，第三条伪造不了。
+    /* 四道，从"我的 syscall 还能不能信"往下退。
+     *
+     * 0) TracerPid 必须为 0。
+     *    这一条在最前面，因为它压过后面全部。被 ptrace 时，tracer 改写的是
+     *    syscall 的返回值本身 —— proot 就是这么工作的：它把 open/stat/readlink
+     *    的返回结果换成 rootfs 里的那些。那种情况下 statfs 报 f_type=0x9fa0、
+     *    stat 报一个 0xE0000000 以上的 inode，全都是 tracer 替我看见的，
+     *    不是内核说的。所以后面三条的前提是这一条成立。
+     *
+     *    这一条也不依赖名字：我们只读这个数字本身，不问是谁 trace 我。
+     *    （不是"comm 以 proot 开头"那种判据 —— 那种谁都能改。）
+     *
+     *    场景对照：真 chroot、真 docker、真 pid namespace 里 TracerPid 都是 0，
+     *    不受影响；只有 ptrace 系的环境被挡下，而那里本来就什么都不该信。
      *
      * 1) statfs("/proc").f_type 必须是 PROC_SUPER_MAGIC (0x9fa0)。
-     *    要造出这个值得挂一个真 procfs（要 CAP_SYS_ADMIN），或者用 FUSE
-     *    顶一个 —— 而 FUSE 的 f_type 是 0x65735546，一样过不了。
-     *    这条直接否掉"把 /proc 换成目录/FUSE"的全部玩法。
+     *    挡住"把 /proc 换成普通目录"和"FUSE 顶一个"（FUSE 的 f_type
+     *    是 0x65735546）。挂真 procfs 需要 CAP_SYS_ADMIN。
      *
-     * 2) /proc/self/ns/pid 的 inode 必须在 procfs 的分配区间
-     *    (>= 0xE0000000)。普通文件系统上造一个同名文件，inode 是那个
-     *    文件系统的量级，远小于这个数。
+     * 2) /proc/self/ns/pid 的 inode >= 0xE0000000。procfs 的 inode 由内核
+     *    在这之上分配，普通文件系统上造的假文件差着数量级。
      *
-     * 3) 自洽：/proc/self 指向自己的 pid，/proc/self/status 的 Pid 等于
-     *    自己的 pid。
+     * 3) 自洽：/proc/self 指向自己的 pid，/proc/self/status 的 Pid 也等于它。
+     *    这一条只能排除半成品 —— 伪造的文件当然能自己写对 Pid，它证明不了
+     *    任何事。
      *
-     * 注意 3 单独不够用 —— 伪造的文件当然能自己写成对的 Pid，这一条
-     * 只能排除"半成品"。真正的门槛是 1 和 2，它们要求伪造者付出挂载
-     * 特权，而不只是拼几个字符串。
-     *
-     * 仍然承认边界：把一个真 procfs（宿主那个）bind 到 /proc，1、2、3
-     * 全过。那种情况下 /proc/self/cgroup 确实是宿主的路径 —— 这一条靠
-     * cgroup 自己兜（写不进去就降级），不靠这里猜。 */
-    struct statfs sf;
-    if (statfs("/proc", &sf) < 0) return 0;
-    if ((unsigned long)sf.f_type != 0x9fa0UL) return 0;
+     * 仍然承认边界：没有 tracer 的前提下，一个宿主的真 procfs 被 bind 到
+     * /proc，1、2、3 全过，而 /proc/self/cgroup 确实是宿主的路径。这一条
+     * 靠 cgroup 自己兜 —— 写不进去就降级，不靠这里猜。 */
+    FILE *sf = fopen("/proc/self/status", "re");
+    if (!sf) return 0;
+    char line[256];
+    long tracer = -1;
+    while (fgets(line, sizeof line, sf)) {
+        if (strncmp(line, "TracerPid:", 10) != 0) continue;
+        tracer = strtol(line + 10, NULL, 10);
+        break;
+    }
+    fclose(sf);
+    if (tracer != 0) return 0;   /* 负数是"读不到"，同样不放行 */
+
+    struct statfs sfst;
+    if (statfs("/proc", &sfst) < 0) return 0;
+    if ((unsigned long)sfst.f_type != 0x9fa0UL) return 0;
 
     struct stat st;
     if (stat("/proc/self/ns/pid", &st) < 0) return 0;
@@ -106,7 +126,6 @@ int proc_is_trustworthy(void)
 
     FILE *f = fopen("/proc/self/status", "re");
     if (!f) return 0;
-    char line[256];
     int ok = 0;
     while (fgets(line, sizeof line, f)) {
         if (strncmp(line, "Pid:", 4) != 0) continue;

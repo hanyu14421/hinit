@@ -477,11 +477,11 @@ jobs:
         run: python3 tests/integration/control.py build/hinit build/hinitctl 2>&1 | tee integration.log
 
       # 不验"是不是 proot"，只验"/proc 不可信时认不认得出来"。
-      # 判据三条：/proc 的 f_type 必须是 PROC_SUPER_MAGIC；/proc/self/ns/pid
-      # 的 inode 必须在 procfs 区间；/proc/self 与 Pid 必须自洽。
-      # 前两条伪造不了（要挂真 procfs 或顶 FUSE，f_type 都对不上），
-      # 第三条只用来排除半成品 —— 注意 Pid 字段本身是可以自己写的，
-      # 它证明不了任何事，真正的门槛在前两条。
+      # 判据四道：TracerPid 必须为 0；/proc 的 f_type 必须是 PROC_SUPER_MAGIC；
+      # /proc/self/ns/pid 的 inode 必须在 procfs 区间；/proc/self 与 Pid 自洽。
+      # TracerPid 压在最前面，因为被 ptrace 时改写的正是 syscall 返回值本身 ——
+      # proot 可以让我看见任意 f_type 和任意 inode，前三条的前提都是这一条。
+      # 最后那条自洽只用来排除半成品：Pid 是文件内容，伪造者当然能自己写。
       - name: /proc 被换成空目录时必须认出来（不看容器名字）
         run: |
           sudo apt-get install -y --no-install-recommends proot
@@ -512,6 +512,24 @@ jobs:
           grep "/proc 不可信" /tmp/procdef.log > /dev/null \
             || { echo "::error::proot 默认 /proc 被当成可信的了 —— 判据被绕过"; exit 1; }
 
+      # tmoe 的形态：-b /proc 把真 procfs 整体绑进来（f_type 和 ns inode 全真），
+      # 再从 proot_proc/proc.tar.xz 解出的静态快照逐条盖住 uptime / stat /
+      # version / cap_last_cap 这些。只看 /proc 内容的话这套是过得了的，
+      # 它被挡下只有一条理由：它是个 ptrace 前缀，TracerPid 不是 0。
+      - name: 真 procfs + 假信息文件（tmoe 形态）必须判不可信
+        run: |
+          printf '99999999.00 99999999.00\n' > /tmp/fake_uptime
+          set +e
+          HINIT_DIR=/tmp/pcfg HINIT_CTL_PATH=/tmp/pcfg/h3.sock HINIT_LOG_DIR=/tmp/pcfg/log3 \
+            timeout 6 proot -b /proc -b /tmp/fake_uptime:/proc/uptime ./build/hinit --container > /tmp/proctmoe.log 2>&1
+          echo "exit=$?"
+          set -e
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/proctmoe.log
+          grep "/proc 不可信" /tmp/proctmoe.log > /dev/null \
+            || { echo "::error::tmoe 形态被判成可信了 —— 内容检查骗过去了"; exit 1; }
+          grep "全程禁用 cgroup" /tmp/proctmoe.log > /dev/null \
+            || { echo "::error::不可信却没禁 cgroup"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝
@@ -536,6 +554,7 @@ jobs:
           path: |
             integration.log
             /tmp/procdef.log
+            /tmp/proctmoe.log
             /tmp/proc.log
           if-no-files-found: ignore
 
