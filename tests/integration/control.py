@@ -48,8 +48,27 @@ env = dict(os.environ, XDG_RUNTIME_DIR=run, HINIT_DIR=cfg, HINIT_NO_CGROUP="1")
 log = open(os.path.join(tmp, "out.log"), "w+")
 p = subprocess.Popen([HINIT, "--user"], env=env, stdout=log, stderr=log)
 
-for _ in range(200):
-    if os.path.exists(sp):
+def connectable(path, timeout=0.2):
+    """socket 文件存在 != 已经在 listen。
+
+    bind(2) 就会建出这个文件，listen(2) 还在后面，中间那几微秒里连上去
+    拿的是 ECONNREFUSED。等"文件存在"就开跑，在本地 gcc 上一直没撞到，
+    alpine/musl/clang-debug 上撞到了 —— 所以这里等到真能连上为止。
+    探针连接本身无害：服务端 accept 后读到 EOF 就关，不占表位。
+    """
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+for _ in range(300):
+    if os.path.exists(sp) and connectable(sp):
         break
     time.sleep(0.02)
 
