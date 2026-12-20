@@ -345,6 +345,12 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  * 子进程，它们死的时候没有任何人收到通知。只能每轮问一句
                  * "组里还有人吗" —— probe_ms 保证最多隔 500ms 就问一次。 */
                 if (s->type == ST_BGPROCESS && s->pid == 0) {
+                    /* 组里没人 ≠ 服务没了：daemon 可能 setsid 逃出了这个组，
+                     * pid-file 才是它真正的 pid。先问一句再判死 —— 不问的话，
+                     * 一个正常的 daemon 化服务会被当场判死，日志还理直气壮地
+                     * 写着 "group empty"。pgroup 降级档最容易在这里骗人。 */
+                    if (!pilot_alive_in(s) && s->pid_file)
+                        (void)pilot_check_pidfile(s);
                     if (!pilot_alive_in(s)) {
                         s->probe_ms = 0;
                         /* 先说"发生了什么"，再说"然后怎么办"。

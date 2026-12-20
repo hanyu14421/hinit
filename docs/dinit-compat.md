@@ -296,7 +296,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
 | `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
 | `capabilities` `capabilities +=` | 已实现，dinit 的 IAB 三向量原样搬家：`^cap` 同时进 I 和 A（"给非特权进程一个能力"的写法）、`%cap` 只进 A、`!cap` 进 B（从 bounding 砍掉）、裸 `cap` 只进 I。名字带不带 `CAP_` 都认，大小写不敏感；`all` 展开成内核当前的全部位。不链接 libcap —— capset / PR_CAPBSET_DROP / PR_CAP_AMBIENT 三步直接调，顺序在 `capiab.c` 里写明（先砍 bounding、再设 I、最后抬 A；反过来做会拿到一串 EPERM，而每一项本来都能成）。它和 `no-new-privs` 一起配是对的：ambient 在 exec 后仍在，no-new-privs 只是不许 exec 再拿新的，两者不打架 |
-| `signal-process-only` | 已实现，按 dinit 原话"任何时候发信号都只发主进程"（不只是停止）：停止、硬杀、清场三条路径都不碰进程组和笼子。**它同时改了停止的完成判据** —— 主进程死了就算停完，组里剩下的变孤儿。不改的话配了这个键的服务永远停在 STOPPING：键说"后代归我管"，那里说"必须等后代死光"，两句直接打架。落 DOWN 时日志带 `descendants left running (signal-process-only)` |
+| `signal-process-only` | 已实现，按 dinit 原话"任何时候发信号都只发主进程"（不只是停止）：停止、硬杀、清场三条路径都不碰进程组和笼子。**它同时改了停止的完成判据** —— 主进程死了就算停完，组里剩下的变孤儿。不改的话配了这个键的服务永远停在 STOPPING：键说"后代归我管"，那里说"必须等后代死光"，两句直接打架。落 DOWN 时日志带 `descendants left running (signal-process-only)`。**边界：`signal-process-only` 去掉的是「进程组」这个集合，不是「服务进程」。**`pid-file` 声明的那个 pid 是服务的身份（单个进程），两条路径都要发；否则表里写着 `down`、机器上还跑着那个服务 —— 那正是 hinit 最反对的状态。上一版在 `pilot_stop()` 的组分支里 `return`，把 pid-file 那段一起跳过了，于是软停不碰真身、硬杀照杀，同一个键在两条路径上理解不一样 |
 | `securebits` `securebits +=` | 已实现，dinit 的三族原样搬：`keep-caps` / `no-setuid-fixup` / `noroot`，各可加 `-locked` 后缀。`NO_CAP_AMBIENT_RAISE` 不开放 —— 那个位和 `capabilities` 的 ambient 抬升直接对冲，两个键一起配等于在配置里互相拆台。验证方式见 C5 |
 | `inittab-id` `inittab-line` | **明确报错**。这两个键唯一用途是把 getty 注册进 utmp；glibc 的 utmp 在 musl 下没有，静态构建还要拖 NSS。认了不写等于宣称做了没做的事，同 `log-type = pipe` |
 
@@ -310,6 +310,12 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C5''. `bgprocess` 判死之前必须先问 pid-file
+
+`sched.c` 的 UP 探测判的是「500ms 一轮，组里还有人吗」。但 `bgprocess` 的子孙不是 hinit 的子进程，`setsid` 之后连进程组都逃出去了 —— 于是组是空的、服务是活的，一轮之后被判死，日志还写着 `group empty (bgprocess)`，看上去理直气壮。所以判死之前先读一次 `pid-file`：组空 + 真身活着 = 还在 UP。
+
+这条只有 `pgroup` 降级档才暴露（`HINIT_NO_CGROUP=1`）：有笼子时 `cgroup_count` 看得见逃出组的孙子，pid-file 只是保险。也就是说它是个环境依赖的 bug，在能跑 cgroup 的机器上永远测不出来 —— 集成测试第 7 组专门跑 `HINIT_NO_CGROUP=1`，就是为了钉住这条路。
 
 ### C5'. `signal-process-only` 的判据为什么要卡 0.5 秒
 

@@ -355,6 +355,58 @@ time.sleep(3.0)
 st_b = ctl("status", "b").stdout
 ok(not alive(pb), "没配的对照组成员被清掉（判据不是永远为真的）")
 ok('"state":"down"' in st_b, "对照组也落到 down")
+# 7) bgprocess + pid-file + signal-process-only：硬杀路径必须照杀真身。
+#
+#    这里判的是"服务进程"和"进程组"的边界。signal-process-only 去掉的是
+#    进程组那个集合；pid-file 声明的那个 pid 是服务本身的身份，不是一堆
+#    后代，所以两条路径都得发。上一版软停掉是 return 出函数，把这段一起
+#    跳过了，硬杀却照杀 —— 同一个键在两条路径上理解不一样。
+pidcfg = os.path.join(tmp, "pidcfg")
+os.makedirs(pidcfg)
+dpid = os.path.join(tmp, "daemon.pid")
+with open(os.path.join(pidcfg, "d.conf"), "w") as f:
+    f.write('type = bgprocess\nsignal-process-only\nstop-timeout = 2\n'
+            'pid-file = %s\n'
+            'command = /bin/sh -c "setsid sleep 300 & echo $! > %s; exit 0"\n'
+            % (dpid, dpid))
+pidsock = os.path.join(tmp, "pid.sock")
+env7 = dict(os.environ, HINIT_DIR=pidcfg, HINIT_SOCK=pidsock,
+            HINIT_LOG_DIR=os.path.join(tmp, "pidlog"), HINIT_NO_CGROUP="1")
+p7 = subprocess.Popen([HINIT, "--container"], env=env7,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      start_new_session=True)
+for _ in range(300):
+    if connectable(pidsock):
+        break
+    time.sleep(0.02)
+
+def ctl7(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env7, HINIT_SOCK=pidsock),
+                          capture_output=True, text=True, timeout=20)
+
+dp = read_pid(dpid)
+ok(dp > 0, "pid-file 里读到了守护进程（%d）" % dp)
+time.sleep(0.4)
+st_d = ctl7("status", "d").stdout
+ok('"state":"up"' in st_d, "bgprocess 主进程退出、真身还在 = up：%s" % st_d.strip()[:110])
+ok(alive(dp), "主进程退出后真身还活着（发射架语义）")
+ok(ctl7("stop", "d").returncode == 0, "stop d 返回成功")
+time.sleep(3.0)
+# 真身必须被杀：signal-process-only 不保护"服务进程本身"
+ok(not alive(dp), "signal-process-only 下 pid-file 真身仍被停掉（它是服务进程，不是进程组）")
+st_d2 = ctl7("status", "d").stdout
+ok('"state":"down"' in st_d2, "真身被杀后落到 down")
+try:
+    os.kill(dp, signal.SIGKILL)
+except OSError:
+    pass
+p7.terminate()
+try:
+    p7.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p7.kill()
+
 for pid in (pa, pb):
     try:
         os.kill(pid, signal.SIGKILL)

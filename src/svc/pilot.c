@@ -359,6 +359,12 @@ static int pilot_read_pidfile(service_t *s)
     return 0;
 }
 
+/* 组空之后再去问 pid-file。放在这里导出，是因为判"bgprocess 死了没"的
+ * 探测在 sched.c 里（500ms 一轮），而读 pid-file 需要非 const 的 service_t
+ * 才能写 daemon_pid。不导出的话，sched 那边只能看到一个空组，把正常的
+ * daemon 化服务当场判死。 */
+int pilot_check_pidfile(service_t *s) { return pilot_read_pidfile(s); }
+
 int pilot_alive_in(const service_t *s)
 {
     if (s->cg_ok) return cgroup_count(s->cg_path) > 0;
@@ -376,7 +382,9 @@ void pilot_kill_hard(service_t *s)
      * 剩下几个要如实说 —— 宽限期到了还在等，日志里却说"杀了"，
      * 下次排障的人只能从头猜。 */
     /* signal-process-only：整笼和整组都不碰，只杀主进程本身。
-     * 配了这个键的人说的是"后代归服务自己管"，那这里替它清场就是越权。 */
+     * 配了这个键的人说的是"后代归服务自己管"，那这里替它清场就是越权。
+     * 但下面 pid-file 那一行不在此列 —— 它是服务进程本身，必须杀，
+     * 否则表里写着 down、机器上还跑着那个服务，正是 hinit 最反对的状态。 */
     if (s->sig_proc_only) {
         if (s->pid > 0) (void)kill(s->pid, SIGKILL);
     } else if (s->cg_ok) {
@@ -729,9 +737,12 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
     }
     /* 主进程已经走了，只剩 bgprocess 组里的孙子。它们是这个服务的一部分，
      * 停止请求当然要发到整个组（prim_kill 只杀单进程）。
-     * signal-process-only 例外：配了它就是这个服务自己管后代，我们不发组。 */
-    if (s->pgid > 0 && s->sig_proc_only) return 0;
-    if (s->pgid > 0) {
+     *
+     * signal-process-only 去掉的是"进程组"这个集合，不是"服务进程"。
+     * 所以这里只跳过组，**不能 return** —— 下面 pid-file 里的真身还要发：
+     * 它是这个服务的身份，不是一堆后代。上一版写成 return，结果是软停止
+     * 不碰真身、硬杀却照杀，两条路径对同一个键的理解不一样。 */
+    if (s->pgid > 0 && !s->sig_proc_only) {
         if (kill(-s->pgid, tsig) == 0) return 0;
         /* ESRCH = 组里已经没人了。不能就此收工：daemon 可能 setsid 逃出了
          * 这个组，它还在跑，只是不在这组里 —— 继续往 pid-file 找。 */

@@ -46,6 +46,7 @@ void     sched_settle_stop(service_t *s, uint64_t now);
 /* 进程/组是否还有活口；硬杀整个组。
  * 这两个给 reconcile 的 SIGKILL 兜底用 —— 宽限期到了没人处理 SIGCHLD，
  * 只有协调循环自己能补这一刀，所以不能藏在 pilot.c 里当 static。 */
+int      pilot_check_pidfile(service_t *s);
 int      pilot_alive_in(const service_t *s);
 void     pilot_kill_hard(service_t *s);
 
