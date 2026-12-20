@@ -378,8 +378,12 @@ with open(os.path.join(pidcfg, "d.conf"), "w") as f:
 pidsock = os.path.join(tmp, "pid.sock")
 env7 = dict(os.environ, HINIT_DIR=pidcfg, HINIT_SOCK=pidsock,
             HINIT_LOG_DIR=os.path.join(tmp, "pidlog"), HINIT_NO_CGROUP="1")
+# hinit 的话要留档：这组失败过两次，两次都只能看到"真身还活着"，
+# 看不到 hinit 自己说了什么 —— 没有日志就只能猜。
+os.makedirs(os.path.join(tmp, "pidlog"), exist_ok=True)
+err7 = open(os.path.join(tmp, "pidlog", "hinit.err"), "w")
 p7 = subprocess.Popen([HINIT, "--container"], env=env7,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=err7,
                       start_new_session=True)
 for _ in range(300):
     if connectable(pidsock):
@@ -398,9 +402,24 @@ st_d = ctl7("status", "d").stdout
 ok('"state":"up"' in st_d, "bgprocess 主进程退出、真身还在 = up：%s" % st_d.strip()[:110])
 ok(alive(dp), "主进程退出后真身还活着（发射架语义）")
 ok(ctl7("stop", "d").returncode == 0, "stop d 返回成功")
-time.sleep(3.0)
+# 等它真的死，而不是固定睡 3 秒。固定睡眠在慢机器上分不出
+# "按宽限期停掉了"和"还没轮到它" —— 而这两件事的结论完全相反。
+killed = False
+for _ in range(160):              # 最多 8 秒
+    if not alive(dp):
+        killed = True
+        break
+    time.sleep(0.05)
 # 真身必须被杀：signal-process-only 不保护"服务进程本身"
-ok(not alive(dp), "signal-process-only 下 pid-file 真身仍被停掉（它是服务进程，不是进程组）")
+ok(killed, "signal-process-only 下 pid-file 真身仍被停掉（它是服务进程，不是进程组）")
+if not killed:
+    err7.flush()
+    try:
+        with open(os.path.join(tmp, "pidlog", "hinit.err")) as f:
+            print("---- hinit 日志 ----")
+            print(f.read()[-1500:])
+    except OSError:
+        pass
 st_d2 = ctl7("status", "d").stdout
 ok('"state":"down"' in st_d2, "真身被杀后落到 down")
 try:
