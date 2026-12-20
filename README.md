@@ -8,6 +8,17 @@ Linux 服务管理器。纯 C，无第三方依赖，既能当 PID 1，也能在
 - 平台：Linux only
 - 依赖：libc
 
+## 和 dinit 的差异
+
+对着上游 `v0.23.0-16-gf719305` 的 manpage 和解析器逐条核过，差异清单在
+[`docs/dinit-compat.md`](docs/dinit-compat.md)。最要紧的三条：
+
+- `restart` 的取值和 dinit **零交集**（dinit 是 `yes|on-failure|no`，hinit 是
+  `never|on-fail|always`），dinit 的服务文件第 3 行就会被拒。
+- dinit 的依赖键用冒号（`depends-ms: tty1`），hinit 只认等号。
+- dinit 的时间键是**秒**，hinit 是毫秒，裸数字差一千倍。
+
+
 ## 编译
 
 需要 meson（>= 1.1）和 ninja，gcc 或 clang 均可。
