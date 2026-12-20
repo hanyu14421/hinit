@@ -414,6 +414,32 @@ jobs:
             exit 1
           fi
 
+      # Ctrl-Alt-Del 那条路。内核把 CAD 映射成 SIGINT 发给 PID 1（dinit.cc:619
+      # 的注释就是这么写的），hinit 在 svcmgr.c:699 把它映射成 SVCMGR_REBOOT。
+      #
+      # 上一版我把这条跳过了，理由写的是"内核给全局 init 的 SIGNAL_UNKILLABLE
+      # 会让断言不稳定"。查了内核之后这句是错的：sig_ignored() 里对 blocked
+      # 的信号直接返回 false，根本不进 SIG_IGN/SIG_DFL 那套判断。hinit 是
+      # sigprocmask(SIG_BLOCK) + signalfd，信号一定进 pending 队列。
+      # dinit 用的也是这一套（dinit.cc:540 同一个调用），它做 PID 1 靠
+      # Ctrl-Alt-Del 重启用了几十年 —— 那才是这条路径能不能用的证据。
+      - name: Ctrl-Alt-Del (SIGINT) reboots too
+        run: |
+          set -eu
+          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\n(sleep 4; kill -INT 1) &\nexec /hinit\n' \
+            > initramfs/init
+          chmod +x initramfs/init
+          ( cd initramfs && find . | cpio -o -H newc --quiet | gzip -9 ) > initramfs-cad.cpio.gz
+
+          timeout 40 qemu-system-x86_64 -kernel "$PWD/vmlinuz" -initrd initramfs-cad.cpio.gz \
+            -append "console=ttyS0 panic=-1 quiet" -nographic \
+            -m 512 -smp 1 -nic none 2>&1 | tee cad.log || true
+
+          boots=$(grep -c "loaded 1 services" cad.log || true)
+          echo "--- SIGINT 之后启动次数: $boots"
+          test "$boots" -ge 2 \
+            || { echo "::error::SIGINT 没有走到 reboot（只启动 $boots 次）"; tail -30 cad.log; exit 1; }
+
       - name: Keep boot log
         if: always()
         uses: actions/upload-artifact@v4
@@ -422,6 +448,7 @@ jobs:
           path: |
             boot.log
             reboot.log
+            cad.log
           if-no-files-found: ignore
 
 
