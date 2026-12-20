@@ -476,10 +476,13 @@ jobs:
       - name: Control plane integration
         run: python3 tests/integration/control.py build/hinit build/hinitctl 2>&1 | tee integration.log
 
-      # 不验"是不是 proot"，只验"/proc 被换掉时认不认得出来"。
-      # 判据是自洽性：/proc/self 必须指向自己的 pid，Pid 字段也必须等于它。
-      # 名字可以改、comm 可以改，Pid 改不了。
-      - name: /proc 被换掉时必须认出来（不看容器名字）
+      # 不验"是不是 proot"，只验"/proc 不可信时认不认得出来"。
+      # 判据三条：/proc 的 f_type 必须是 PROC_SUPER_MAGIC；/proc/self/ns/pid
+      # 的 inode 必须在 procfs 区间；/proc/self 与 Pid 必须自洽。
+      # 前两条伪造不了（要挂真 procfs 或顶 FUSE，f_type 都对不上），
+      # 第三条只用来排除半成品 —— 注意 Pid 字段本身是可以自己写的，
+      # 它证明不了任何事，真正的门槛在前两条。
+      - name: /proc 被换成空目录时必须认出来（不看容器名字）
         run: |
           sudo apt-get install -y --no-install-recommends proot
           rm -rf /tmp/fakeproc /tmp/pcfg && mkdir -p /tmp/fakeproc /tmp/pcfg
@@ -496,6 +499,35 @@ jobs:
           grep "全程禁用 cgroup" /tmp/proc.log > /dev/null \
             || { echo "::error::/proc 不可信却没禁用 cgroup —— 会照着假路径去限制别人"; exit 1; }
 
+      # 空目录是送分题。proot 默认会把 /proc 换成它自己合成的那份，这是
+      # 真实用法下最可能骗过判据的形态 —— 这条才是这次重构最重要的回归。
+      - name: proot 默认的 /proc 不能被误认为可信
+        run: |
+          set +e
+          HINIT_DIR=/tmp/pcfg HINIT_CTL_PATH=/tmp/pcfg/h2.sock HINIT_LOG_DIR=/tmp/pcfg/log2 \
+            timeout 6 proot -0 ./build/hinit --container > /tmp/procdef.log 2>&1
+          echo "exit=$?"
+          set -e
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/procdef.log
+          grep "/proc 不可信" /tmp/procdef.log > /dev/null \
+            || { echo "::error::proot 默认 /proc 被当成可信的了 —— 判据被绕过"; exit 1; }
+
+      # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
+      # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
+      - name: PID 1 传 --container 必须被拒绝
+        run: |
+          set +e
+          out=$(sudo unshare -p -f --mount-proc ./build/hinit --container 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          echo "rc=$rc"
+          [ "$rc" = "2" ] || { echo "::error::PID 1 传 --container 应 exit 2，实得 $rc"; exit 1; }
+          case "$out" in
+            *"必须走 init 入口"*) echo "拒绝理由明确 ✓" ;;
+            *) echo "::error::拒绝了但没给理由"; exit 1 ;;
+          esac
+
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
@@ -503,6 +535,7 @@ jobs:
           name: integration-log
           path: |
             integration.log
+            /tmp/procdef.log
             /tmp/proc.log
           if-no-files-found: ignore
 

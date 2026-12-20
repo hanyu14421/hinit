@@ -155,7 +155,13 @@ static int run_without_pid1(int as_container)
                    .log_path = lpath };
 
     const svcmgr_exit_t r = svcmgr_run(&m);
-    fprintf(stderr, "[hinit] 退出 (%d)\n", (int)r);
+    if (as_container)
+        fprintf(stderr,
+                "[hinit] 容器实例退出（%d）。只停服务：没有 pid namespace 的 1 号身份，"
+                "umount 和 reboot(2) 都不该由我们做。本进程退出就是容器关机的全部含义："
+                "外层看 exit 状态即可\n", (int)r);
+    else
+        fprintf(stderr, "[hinit] 退出 (%d)\n", (int)r);
     return r == SVCMGR_ERROR ? 1 : 0;
 }
 

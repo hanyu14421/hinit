@@ -25,14 +25,26 @@ int main(int argc, char **argv)
 
     /* --user 是显式的，不靠 getpid() 猜：同一个二进制既能当 PID 1，
      * 也能在用户会话里当普通进程（dinit 的 -u 同理）。 */
-    if (argc > 1 && (!strcmp(argv[1], "--user") || strcmp(argv[1], "-u") == 0))
-        return user_main();
-
+    const int want_user =
+        argc > 1 && (!strcmp(argv[1], "--user") || strcmp(argv[1], "-u") == 0);
     /* --container：有文件系统隔离、但没有 pid namespace 的环境（chroot），
      * 里面不存在 1 号进程，所以 hinit 不可能是 child_reaper。给它一个显式
      * 入口，而不是让它去猜 —— 猜错的代价是 prim_kill(-1) 杀掉宿主全部进程。 */
-    if (argc > 1 && !strcmp(argv[1], "--container"))
-        return container_main();
+    const int want_container = argc > 1 && !strcmp(argv[1], "--container");
+
+    /* 这两个入口的身份前提都是"我不是这个 pid namespace 的 child_reaper"。
+     * 真 PID 1 传它们，等于用非 init 入口绕开 init 入口的 /proc 检查 ——
+     * 那项检查存在的理由，正是"在不可信的 /proc 上别做关机流程"。
+     * 明确拒绝，不静默降级成普通服务管理器。 */
+    if ((want_user || want_container) && getpid() == 1) {
+        fprintf(stderr,
+                "[hinit] fatal: getpid()==1 却要求 %s —— PID 1 必须走 init 入口，"
+                "不能用非 init 入口绕过 /proc 检查\n",
+                want_user ? "--user" : "--container");
+        return 2;
+    }
+    if (want_user) return user_main();
+    if (want_container) return container_main();
 
     /* getpid()==1 却读不出自洽的 /proc：正常的 PID 1 不可能这样。
      * 说明 /proc 被换掉了，这时 namespace、cgroup 全是假信息，宁可不当这个

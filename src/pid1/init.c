@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/reboot.h>
 #include <time.h>
 #include <unistd.h>
@@ -66,6 +67,35 @@ static int in_child_pidns(void)
  */
 int proc_is_trustworthy(void)
 {
+    /* 三条，缺一不可。前两条能伪造，第三条伪造不了。
+     *
+     * 1) statfs("/proc").f_type 必须是 PROC_SUPER_MAGIC (0x9fa0)。
+     *    要造出这个值得挂一个真 procfs（要 CAP_SYS_ADMIN），或者用 FUSE
+     *    顶一个 —— 而 FUSE 的 f_type 是 0x65735546，一样过不了。
+     *    这条直接否掉"把 /proc 换成目录/FUSE"的全部玩法。
+     *
+     * 2) /proc/self/ns/pid 的 inode 必须在 procfs 的分配区间
+     *    (>= 0xE0000000)。普通文件系统上造一个同名文件，inode 是那个
+     *    文件系统的量级，远小于这个数。
+     *
+     * 3) 自洽：/proc/self 指向自己的 pid，/proc/self/status 的 Pid 等于
+     *    自己的 pid。
+     *
+     * 注意 3 单独不够用 —— 伪造的文件当然能自己写成对的 Pid，这一条
+     * 只能排除"半成品"。真正的门槛是 1 和 2，它们要求伪造者付出挂载
+     * 特权，而不只是拼几个字符串。
+     *
+     * 仍然承认边界：把一个真 procfs（宿主那个）bind 到 /proc，1、2、3
+     * 全过。那种情况下 /proc/self/cgroup 确实是宿主的路径 —— 这一条靠
+     * cgroup 自己兜（写不进去就降级），不靠这里猜。 */
+    struct statfs sf;
+    if (statfs("/proc", &sf) < 0) return 0;
+    if ((unsigned long)sf.f_type != 0x9fa0UL) return 0;
+
+    struct stat st;
+    if (stat("/proc/self/ns/pid", &st) < 0) return 0;
+    if ((unsigned long)st.st_ino < 0xE0000000UL) return 0;
+
     char want[32], got[64];
     snprintf(want, sizeof want, "%d", (int)getpid());
 
