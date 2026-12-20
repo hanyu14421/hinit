@@ -169,3 +169,13 @@ void perr(char *err, size_t errlen, const char *fname, int lineno,
     vsnprintf(err + n, errlen - (size_t)n, fmt, ap);
     va_end(ap);
 }
+
+int svc_bool(const char *v, const char *key, const char *fname, int lineno,
+             char *err, size_t errlen)
+{
+    if (v[0] == '\0' || !strcmp(v, "yes") || !strcmp(v, "true")) return 1;
+    if (!strcmp(v, "no") || !strcmp(v, "false")) return 0;
+    perr(err, errlen, fname, lineno,
+         "%s 是无值键，或写 yes/true/no/false，得到 '%s'", key, v);
+    return -EINVAL;
+}

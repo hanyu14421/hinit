@@ -894,19 +894,17 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                 return -EINVAL;
 
         } else if (!strcmp(k, "no-new-privs")) {
-            /* dinit 里这是裸键（没有值）。裸写时 v 是空串，按"打开"处理；
-             * 写成 = no/false 也能明确关掉，省得"想关只能删行"。
-             * 不认识的值报错 —— 静默当成 no 会让一条安全配置看起来生效了
-             * 而实际没生效，这是这类键最坏的失败形态。 */
-            if (v[0] == '\0' || !strcmp(v, "yes") || !strcmp(v, "true"))
-                s->no_new_privs = 1;
-            else if (!strcmp(v, "no") || !strcmp(v, "false"))
-                s->no_new_privs = 0;
-            else {
-                perr(err, errlen, fname, lineno,
-                     "no-new-privs 是无值键，或写 yes/true/no/false，得到 '%s'", v);
-                return -EINVAL;
-            }
+            /* 裸键（无值）按"打开"处理，写成 no/false 能明确关掉。 */
+            const int b = svc_bool(v, k, fname, lineno, err, errlen);
+            if (b < 0) return -EINVAL;
+            s->no_new_privs = b;
+
+        } else if (!strcmp(k, "signal-process-only")) {
+            /* dinit 原话是"任何时候发信号都只发主进程，不发整个进程组"，
+             * 不只是停止。 */
+            const int b2 = svc_bool(v, k, fname, lineno, err, errlen);
+            if (b2 < 0) return -EINVAL;
+            s->sig_proc_only = b2;
 
         } else if (!strcmp(k, "ioprio")) {
             if (svc_parse_ioprio(v, k, &s->ioprio, fname, lineno, err, errlen) < 0)

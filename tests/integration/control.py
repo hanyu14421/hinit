@@ -288,5 +288,83 @@ try:
 except subprocess.TimeoutExpired:
     p5.kill()
 
+# 6) signal-process-only：停止的完成判据退回"只看主进程"。
+#
+#    这键的语义是"任何时候发信号都只发主进程"，也就是后代归服务自己管。
+#    那就有一个必然后果：主进程死了、组里还有孙子时，我们既不该替它杀，
+#    也不该干等 —— 否则配了这个键的服务永远停在 STOPPING，说得和做得相反。
+#
+#    两组对照：都留一个 sleep 300 的孙子，一个配了键、一个没配。
+socfg = os.path.join(tmp, "socfg")
+os.makedirs(socfg)
+child_a = os.path.join(tmp, "child_a.pid")
+child_b = os.path.join(tmp, "child_b.pid")
+with open(os.path.join(socfg, "a.conf"), "w") as f:
+    f.write('type = process\nterm-signal = USR1\nstop-timeout = 5\n'
+            'signal-process-only\n'
+            'command = /bin/sh -c "sleep 300 & echo $! > %s; wait"\n' % child_a)
+with open(os.path.join(socfg, "b.conf"), "w") as f:
+    f.write('type = process\nterm-signal = USR1\nstop-timeout = 1\n'
+            'command = /bin/sh -c "sleep 300 & echo $! > %s; wait"\n' % child_b)
+sosock = os.path.join(tmp, "so.sock")
+env6 = dict(os.environ, HINIT_DIR=socfg, HINIT_SOCK=sosock,
+            HINIT_LOG_DIR=os.path.join(tmp, "solog"), HINIT_NO_CGROUP="1")
+p6 = subprocess.Popen([HINIT, "--container"], env=env6,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      start_new_session=True)
+for _ in range(300):
+    if connectable(sosock):
+        break
+    time.sleep(0.02)
+
+def ctl(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env6, HINIT_SOCK=sosock),
+                          capture_output=True, text=True, timeout=20)
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def read_pid(path):
+    for _ in range(200):
+        if os.path.exists(path):
+            with open(path) as f:
+                t = f.read().strip()
+            if t:
+                return int(t)
+        time.sleep(0.02)
+    return 0
+
+pa, pb = read_pid(child_a), read_pid(child_b)
+ok(pa > 0 and pb > 0, "两个服务都留下了孙进程（%d / %d）" % (pa, pb))
+ok(ctl("stop", "a").returncode == 0, "stop a 返回成功")
+ok(ctl("stop", "b").returncode == 0, "stop b 返回成功")
+# 配了键的那一路必须**立刻**落 down：stop-timeout 是 5 秒，这里 0.5 秒就看 ——
+# 如果它走了"等宽限期再清场"，0.5 秒时还在 stopping。等 3 秒再看就分不出
+# "立刻停完"和"超时后停完"，判据会变成永远通过。
+time.sleep(0.5)
+st_a = ctl("status", "a").stdout
+ok(alive(pa), "signal-process-only 下孙进程没被我们杀掉")
+ok('"state":"down"' in st_a, "signal-process-only 下主进程死了就算停完：%s" % st_a.strip()[:120])
+# 没配的：祖先关系照旧，宽限期（1 秒）到了之后组被清干净
+time.sleep(3.0)
+st_b = ctl("status", "b").stdout
+ok(not alive(pb), "没配的对照组成员被清掉（判据不是永远为真的）")
+ok('"state":"down"' in st_b, "对照组也落到 down")
+for pid in (pa, pb):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+p6.terminate()
+try:
+    p6.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p6.kill()
+
 print("integration/control: %d failed" % fails)
 sys.exit(1 if fails else 0)

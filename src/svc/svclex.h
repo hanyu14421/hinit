@@ -31,4 +31,11 @@ void  lex_strip_comment(char *line);
 void  perr(char *err, size_t errlen, const char *fname, int lineno,
            const char *fmt, ...) PRINTF_FMT(5, 6);
 
+/* 无值键的取值：裸写 / yes / true 是 1，no / false 是 0，别的报错。
+ * 不认识的值当成 0 是最坏的失败形态 —— 一条安全配置看起来生效了，
+ * 实际一个字都没做。所以这里只认这五个词，其余 -EINVAL。
+ * 返回 1 / 0 / -EINVAL。 */
+int svc_bool(const char *v, const char *key, const char *fname, int lineno,
+             char *err, size_t errlen);
+
 #endif

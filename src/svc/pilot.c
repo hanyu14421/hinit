@@ -375,7 +375,11 @@ void pilot_kill_hard(service_t *s)
      * 也可能是写不进去。所以清场走 cgroup_kill_all（带退回），
      * 剩下几个要如实说 —— 宽限期到了还在等，日志里却说"杀了"，
      * 下次排障的人只能从头猜。 */
-    if (s->cg_ok) {
+    /* signal-process-only：整笼和整组都不碰，只杀主进程本身。
+     * 配了这个键的人说的是"后代归服务自己管"，那这里替它清场就是越权。 */
+    if (s->sig_proc_only) {
+        if (s->pid > 0) (void)kill(s->pid, SIGKILL);
+    } else if (s->cg_ok) {
         int left = cgroup_kill_all(s->cg_path);
         if (left > 0) svc_log(s, "SIGKILL left %d alive in cgroup", left);
     } else if (s->pgid > 0) {
@@ -400,6 +404,12 @@ static const char *iso_tail(const service_t *s)
 
 static void settle_group(service_t *s)
 {
+    /* signal-process-only：不替服务清后代。剩下的会被下一次启动作业看见
+     * （组还在、pid 还没被复用），但不会由我们杀 —— 这正是键的意思。 */
+    if (s->sig_proc_only) {
+        svc_log(s, "signal-process-only: 跳过清场（后代归服务自己管）");
+        return;
+    }
     if (s->cg_ok) {
         if (cgroup_count(s->cg_path) > 0) {
             int left = cgroup_kill_all(s->cg_path);
@@ -522,9 +532,16 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
          * DOWN 的意思是"这里没有活着的东西"。留在 STOPPING 等宽限期，
          * 到期由 reconcile 用 cgroup.kill 一起清掉。 */
         if (pilot_alive_in(s)) {
-            svc_log(s, s->cg_ok ? "main exited, children still in cgroup"
-                                : "main exited, children still in pgroup");
-            return;
+            if (!s->sig_proc_only) {
+                svc_log(s, s->cg_ok ? "main exited, children still in cgroup"
+                                    : "main exited, children still in pgroup");
+                return;
+            }
+            /* signal-process-only 下，停止的完成判据退回"只看主进程" ——
+             * 否则配了这个键的服务永远停在 STOPPING：它说的"后代不归你管"
+             * 和这里的"必须等后代死光"是直接矛盾的。剩下的变孤儿，
+             * 必须说出来，不能让日志看起来像干净停止。 */
+            svc_log(s, "stopped, descendants left running (signal-process-only)");
         }
         const stop_cause_t cause = s->stop_cause;
         (void)state_go(&s->cur, W_STOPPED);
@@ -711,7 +728,9 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
         return r;
     }
     /* 主进程已经走了，只剩 bgprocess 组里的孙子。它们是这个服务的一部分，
-     * 停止请求当然要发到整个组（prim_kill 只杀单进程）。 */
+     * 停止请求当然要发到整个组（prim_kill 只杀单进程）。
+     * signal-process-only 例外：配了它就是这个服务自己管后代，我们不发组。 */
+    if (s->pgid > 0 && s->sig_proc_only) return 0;
     if (s->pgid > 0) {
         if (kill(-s->pgid, tsig) == 0) return 0;
         /* ESRCH = 组里已经没人了。不能就此收工：daemon 可能 setsid 逃出了

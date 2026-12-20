@@ -79,15 +79,28 @@ static int have_cap_setpcap(void)
 /* exec 之后读自己的 CapEff 报成十六进制。父进程用一个管道接。
  * 这条路径专供 securebits 的行为反证 —— 那个键没有读回接口，
  * 只有"exec 之后还有没有能力"这一个可观察的事实。 */
-static uint64_t capeff_via_exec(int noroot)
+/* 返回 0 表示"这条路径走通了，*out 是 exec 之后的 CapEff"；非 0 表示
+ * 路径本身没走通（fork/pipe 失败、apply 失败、exec 失败、没数据）。
+ *
+ * 这个区分是承重的。上一版这里直接返回 0，于是
+ *
+ *   secbits_apply 失败 -> 子进程 _exit(9) -> 管道没数据 -> 返回 0
+ *
+ * 和"设置成功、CapEff 真的是 0"是同一个值，测试照样通过。安全的判据
+ * 混进了自己的失败信号，等于把"没做成"记成"做到了"。
+ *
+ * 失败用例由调用方用 force_fail 造出来，专门验这一点。 */
+static int capeff_via_exec(int noroot, int force_fail, uint64_t *out)
 {
     int p[2];
-    if (pipe(p) < 0) return 0;
+    if (pipe(p) < 0) return -1;
     const pid_t c = fork();
+    if (c < 0) { close(p[0]); close(p[1]); return -1; }
     if (c == 0) {
         close(p[0]);
         (void)dup2(p[1], 1);
         close(p[1]);
+        if (force_fail) _exit(9);        /* 模拟"设置失败" */
         if (noroot) {
             secbits_t sb = { .bits = 1u << 0 /* SECBIT_NOROOT */, .set = 1 };
             if (secbits_apply(&sb) != 0) _exit(9);
@@ -100,9 +113,14 @@ static uint64_t capeff_via_exec(int noroot)
     const ssize_t n = read(p[0], buf, sizeof buf - 1);
     close(p[0]);
     int st = 0;
-    (void)waitpid(c, &st, 0);
-    if (n <= 0) return 0;
-    return (uint64_t)strtoull(buf, NULL, 16);
+    if (waitpid(c, &st, 0) < 0) return -1;
+    /* 子进程必须正常退出且退出码为 0。少了这一条，"设置失败"和"结果是 0"
+     * 就分不开 —— 判据失败时最该报的是"我没测到"，而不是"通过"。 */
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    *out = (uint64_t)strtoull(buf, NULL, 16);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -205,14 +223,21 @@ int main(int argc, char **argv)
 
     /* ---- securebits：行为反证（只有 root 有信息量） ---- */
     if (geteuid() == 0) {
-        const uint64_t plain = capeff_via_exec(0);
-        const uint64_t noroot = capeff_via_exec(1);
-        printf("      securebits: CapEff 无 noroot=%llx 有 noroot=%llx\n",
-               (unsigned long long)plain, (unsigned long long)noroot);
+        uint64_t plain = 0, noroot = 0, junk = 0;
+        const int r1 = capeff_via_exec(0, 0, &plain);
+        const int r2 = capeff_via_exec(1, 0, &noroot);
+        printf("      securebits: CapEff 无 noroot=%llx (rc=%d) 有 noroot=%llx (rc=%d)\n",
+               (unsigned long long)plain, r1, (unsigned long long)noroot, r2);
+        /* 路径本身必须走通。走不通时下面的判据全是假的，先在这里拦下。 */
+        OK(r1 == 0);
+        OK(r2 == 0);
         /* 对照组必须非零，否则这个判据什么也没测到 ——
          * 一个"两个都是 0"的测试看起来永远通过，其实是被测环境没资格。 */
         OK(plain != 0);
         OK(noroot == 0);
+        /* 反过来的那一条：子进程自己失败时，绝不能返回值当成 0 收下。
+         * 这是图里指出的漏洞的回归 —— 上一版这里会得到 0 并且通过。 */
+        OK(capeff_via_exec(0, 1, &junk) != 0);
     }
 
     printf("caps: %d checks, %d failed\n", checks, fails);

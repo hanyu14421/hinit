@@ -346,6 +346,7 @@ typedef struct service {
     /* no-new-privs。run-as 只决定"我是谁"，挡不住服务里跑一个 setuid
      * 程序把权限提回去；这条补的是后者，两者合起来才是完整的降权。 */
     int         no_new_privs;
+    int         sig_proc_only; /* signal-process-only：只发主进程 */
     caps_iab_t  caps;         /* capabilities：IAB 三向量，set=0 表示没配 */
     secbits_t   secbits;      /* securebits：capabilities 的配套 */
 
