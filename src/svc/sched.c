@@ -240,11 +240,15 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                 break;
 
             case S_STARTING:
-                /* 等 SIGCHLD 或外部 stop；process 的 pilot_start 已经同步设过 UP/FAILED。
-                 * 只有 scripted 会在这里停留 —— 它等的是启动脚本退出，
-                 * 所以和 oneshot 一样需要一条"不会来也要来"的期限。 */
-                if (s->type == ST_SCRIPTED && s->start_deadline_ms &&
-                    now >= s->start_deadline_ms) {
+                /* 等 SIGCHLD 或外部 stop；没有 ready-notification 的 process
+                 * 已经在 pilot_start 里同步设过 UP/FAILED，不会走到这里。
+                 * 会停留的有两种：
+                 *   scripted —— 等启动脚本退出；
+                 *   配了 ready-notification 的 —— 等那一个字节。
+                 * 两者都需要一条"不会来也要来"的期限，否则一个卡住的服务
+                 * 就是一个永远不动的表项，既没日志也没错误。 */
+                if ((s->type == ST_SCRIPTED || s->ready_kind != READY_NONE) &&
+                    s->start_deadline_ms && now >= s->start_deadline_ms) {
                     /* dinit 的行为：启动超时不是"判失败"，是"发 SIGINT 让它收手"，
                      * 然后进 stopping 受 stop-timeout 约束，停完再按 restart 策略
                      * 决定重不重试。直接 SIGKILL 等于不给启动脚本任何反应时间。
@@ -262,7 +266,9 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                     s->stop_deadline_ms = now + s->stop_timeout_ms;
                     signal_service(s, SIGINT);
                     (void)state_go(&s->cur, W_START_EXPIRED);
-                    svc_log(s, "start script timeout -> SIGINT, %llu ms to leave",
+                    svc_log(s, "%s -> SIGINT, %llu ms to leave",
+                            s->type == ST_SCRIPTED ? "start script timeout"
+                                                   : "ready notification timeout",
                             (unsigned long long)s->stop_timeout_ms);
                     moved++;
                 }
@@ -444,7 +450,9 @@ uint64_t reconcile_deadline(const service_t *svcs, int n)
 
         /* oneshot 的启动超时同样属于"不靠事件也会到来"的时刻：
          * 卡住的 oneshot 永远不发 SIGCHLD，漏掉它 epoll_wait 就永远睡。 */
-        if (s->cur == S_STARTING && s->type == ST_SCRIPTED && s->start_deadline_ms) {
+        if (s->cur == S_STARTING &&
+            (s->type == ST_SCRIPTED || s->ready_kind != READY_NONE) &&
+            s->start_deadline_ms) {
             if (best == 0 || s->start_deadline_ms < best)
                 best = s->start_deadline_ms;
             continue;

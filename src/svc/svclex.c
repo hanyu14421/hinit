@@ -1,6 +1,7 @@
 #include "svc/svclex.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,4 +153,19 @@ void lex_strip_comment(char *line)
             return;
         }
     }
+}
+
+void perr(char *err, size_t errlen, const char *fname, int lineno,
+          const char *fmt, ...)
+{
+    if (!err || errlen == 0) return;
+
+    const int n = fname ? snprintf(err, errlen, "%s:%d: ", fname, lineno)
+                        : snprintf(err, errlen, "line %d: ", lineno);
+    if (n < 0 || (size_t)n >= errlen) return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err + n, errlen - (size_t)n, fmt, ap);
+    va_end(ap);
 }

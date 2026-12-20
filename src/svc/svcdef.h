@@ -41,6 +41,14 @@ typedef enum {
     OUT_FILE,
 } out_mode_t;
 
+/* 就绪通知的三档。NONE 是默认 —— 不配就是"exec 成功即就绪"，
+ * 这是 process 型一贯的语义，不因为加了这个键就变。 */
+typedef enum {
+    READY_NONE = 0,
+    READY_FD,        /* pipefd:N */
+    READY_ENV,       /* pipevar:NAME */
+} ready_kind_t;
+
 #define HINIT_LOG_DIR  "/run/hinit"
 #define HINIT_LOG_PATH HINIT_LOG_DIR "/log"
 
@@ -158,6 +166,18 @@ typedef struct service {
     int         out_reg;
     char        out_buf[256];         /* 行缓冲：凑满一行才写，半行不落盘 */
     size_t      out_len;
+
+    /* ---- 就绪通知 ----
+     * dinit 的 ready-notification：进程把管道写端拿到手，写一个字节表示
+     * "我准备好了"。在这之前状态停在 STARTING —— 这是 process 型唯一的
+     * 等待窗口，也是 startup 超时唯一有意义的地方（trivial 之外）。
+     * READY_FD 是 pipefd:N（写死号码），READY_ENV 是 pipevar:NAME
+     * （号码由 init 挑，写进环境变量）。 */
+    ready_kind_t ready_kind;
+    int         ready_fd;             /* pipefd:N 的 N */
+    char        ready_env[24];        /* pipevar:NAME 的 NAME */
+    int         ready_r;              /* 运行期读端，-1 = 没有 */
+    int         ready_reg;            /* 已进 epoll */
 
     /* ---- 依赖 ---- */
     /* dep_names 是配置里写的名字，指向 cfg->depstr；

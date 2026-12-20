@@ -106,6 +106,11 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         s->out_reg = 0;
         s->out_len = 0;
     }
+    if (s->ready_r >= 0) {
+        close(s->ready_r);
+        s->ready_r = -1;
+        s->ready_reg = 0;
+    }
 
     const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
                  : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
@@ -137,12 +142,36 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     so.log_uid      = s->log_uid;
     so.log_gid      = s->log_gid;
 
+    /* 就绪管道先建好再 fork：父进程要留着读端，所以不能交给 prim 去建
+     * （它只会把读端当"输出管道"这一个语义来理解）。
+     * O_CLOEXEC 对读端无害 —— 它不出 exec，写端在子进程里被 dup2/F_DUPFD
+     * 换成新 fd，新 fd 不带 CLOEXEC。 */
+    int rp[2] = { -1, -1 };
+    /* smooth 重拉不建：对外说好的 UP 是"进程换了，依赖者什么都看不到"，
+     * 如果这里还等一个字节，就等于把新进程的启动期暴露给了依赖者 ——
+     * 那正是 smooth-recovery 要消除的东西。管道建了没人等，也是白建。 */
+    if (s->ready_kind != READY_NONE && !recovering) {
+        if (pipe2(rp, O_CLOEXEC) < 0) return -errno;
+        so.ready_w    = rp[1];
+        so.ready_fd   = (s->ready_kind == READY_FD) ? s->ready_fd : -1;
+        so.ready_name = (s->ready_kind == READY_ENV) ? s->ready_env : NULL;
+    }
+
     pid_t p = 0;
     int rd = -1;
     int r = prim_spawn_opts(s->argv, s->envp, &so, &rd, &p);
     if (r == 0) {
         s->out_r = rd;
         s->out_owner_pid = p;
+        /* prim 已经在父进程关掉了写端，这里只剩读端。读端要非阻塞，
+         * 否则主循环读它的时候会和服务比谁先动。 */
+        if (rp[0] >= 0) {
+            (void)fcntl(rp[0], F_SETFL, O_NONBLOCK);
+            s->ready_r = rp[0];
+        }
+    } else if (rp[0] >= 0) {
+        close(rp[0]);
+        s->ready_r = -1;
     }
     if (r < 0) {
         s->fail = F_EXEC;
@@ -213,6 +242,17 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         svc_log(s, "recovered (smooth)");
         return 0;
     }
+
+    if (s->ready_kind != READY_NONE) {
+        /* 配了就绪通知：exec 成功不等于准备好了。停在 STARTING，
+         * 由主循环等那一个字节 —— 这是 process 型唯一的等待窗口。
+         * 超时只在配了 start-timeout 时才设：不配就是"一直等"，
+         * 和 dinit 一样，不偷偷给个默认值。 */
+        if (s->start_timeout_ms) s->start_deadline_ms = now + s->start_timeout_ms;
+        svc_log(s, "started, waiting for ready notification");
+        return 0;
+    }
+
     (void)state_go(&s->cur, W_SPAWNED);
     svc_log(s, "started");
     return 0;
@@ -565,6 +605,10 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
         pid_t p = 0;
         int rd = -1;
         if (s->out_r >= 0) { close(s->out_r); s->out_r = -1; s->out_reg = 0; s->out_len = 0; }
+        /* 就绪管道同理：停都停了，还等着它说"我准备好了"没有意义。
+         * 不关的话它一直挂在 epoll 里，而且服务重启时这份旧读端
+         * 会被当成新进程的 —— 一个永远等不到写端的幽灵。 */
+        if (s->ready_r >= 0) { close(s->ready_r); s->ready_r = -1; s->ready_reg = 0; }
         int r = prim_spawn_at(s->stop_argv, s->envp, NULL,
                               s->working_dir, om, &rd, &p);
         if (r < 0) {

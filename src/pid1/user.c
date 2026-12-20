@@ -76,7 +76,12 @@ static int run_without_pid1(int as_container)
     if (as_container) {
         /* 绝不和宿主的 /run/hinit.sock 抢名字。chroot 常常把宿主的 /run
          * bind 进去，同名就会 unlink 掉真正的 init 的控制面。 */
+        /* 两个都认：HINIT_CTL_PATH 是"放哪"的历史名字，HINIT_SOCK 是
+         * hinitctl 唯一认的名字。只认前者的话，container 模式下必须给两个
+         * 变量各设一遍才连得上 —— 而 svcmgr 那边写着"服务端也认 HINIT_SOCK"，
+         * 实际因为 m->sock_path 已经有值而永远走不到那一行。 */
         const char *o = getenv("HINIT_CTL_PATH");
+        if (!o || !*o) o = getenv("HINIT_SOCK");
         snprintf(sock, sizeof sock, "%s", (o && *o) ? o : "/run/hinit-container.sock");
         const char *ld = getenv("HINIT_LOG_DIR");
         snprintf(ldir, sizeof ldir, "%s", (ld && *ld) ? ld : "/run/hinit-container");

@@ -30,6 +30,8 @@ static void keep_runtime(service_t *dst, const service_t *src)
     dst->out_owner_pid     = src->out_owner_pid;
     dst->out_r             = src->out_r;
     dst->out_reg           = src->out_reg;
+    dst->ready_r           = src->ready_r;
+    dst->ready_reg         = src->ready_reg;
     memcpy(dst->out_buf, src->out_buf, sizeof dst->out_buf);
     dst->out_len           = src->out_len;
 }
@@ -59,14 +61,14 @@ static void relink(config_t *cfg, int j)
 /* 可以从表里摘掉的槽：已经停下，且不留任何运行时残留。
  *
  * "停下"必须同时满足 desired==DOWN（配置里已经不要它了）、cur==DOWN（真停了）、
- * pid<=0（没有进程）、out_r<0（管道读完并关闭）。少一项就摘，会：
+ * pid<=0（没有进程）、out_r<0 和 ready_r<0（两根管道都读完并关闭）。少一项就摘，会：
  *   - 摘掉一个还在停的服务 → 它的 SIGCHLD 找不到 service_t → 变孤儿
  *   - 摘掉一个管道没读完的 → 最后几行日志永远丢掉
  * desired==DOWN 这一条尤其关键：刚被本轮标 DOWN 的服务还没停，不能动。 */
 static int reclaimable(const service_t *s)
 {
     return s->desired == D_DOWN && s->cur == S_DOWN &&
-           s->pid <= 0 && s->out_r < 0 && s->out_owner_pid <= 0;
+           s->pid <= 0 && s->out_r < 0 && s->ready_r < 0 && s->out_owner_pid <= 0;
 }
 
 /* 把 fresh 第 i 个槽的**配置**搬进 cfg 第 j 个槽，存储和指针一起搬。

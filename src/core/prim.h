@@ -86,6 +86,16 @@ typedef struct {
     unsigned    log_mode;
     uid_t       log_uid;
     gid_t       log_gid;
+
+    /* 就绪通知的写端。-1 = 没配。管道由调用方建（它要留着读端），
+     * 这里只负责把它安到子进程该看见的位置，并在父进程关掉自己的副本 ——
+     * 不关的话读端等不到 EOF，服务死了都还挂着。
+     *   ready_name == NULL → dup2 到 ready_fd（pipefd:N）
+     *   ready_name != NULL → 挑一个空闲 fd，把号码写进这个环境变量（pipevar）
+     * 注意 pipefd:N 与激活 socket 的 fd 3 冲突时 N 不能是 3。 */
+    int         ready_w;
+    int         ready_fd;
+    const char *ready_name;
 } spawn_opts_t;
 
 /* 全哨兵的 spawn_opts。所有调用点必须从这里起步，不能写 {0} ——

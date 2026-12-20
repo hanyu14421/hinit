@@ -685,6 +685,52 @@ jobs:
           test "$(stat -c %a /tmp/lk/svc.log)" = "640" \
             || { echo "::error::logfile-permissions 没生效"; exit 1; }
 
+      # ready-notification：dinit 用管道，不是 NOTIFY_SOCKET。核心判据不是
+      # "最后起来了"，而是"没收到字节之前不能算起来" —— 一个只测最终态的
+      # 测试在实现退化成"exec 成功即 UP"时照样通过，等于什么都没测。
+      - name: ready-notification 在收到字节之前必须停在 starting
+        run: |
+          rm -rf /tmp/rn && mkdir -p /tmp/rn/etc/hinit.d
+          cat > /tmp/rn/etc/hinit.d/slow.conf <<'EOS'
+          type = process
+          command = /bin/sh -c "sleep 2; echo ok >&3; exec sleep 30"
+          ready-notification = pipefd:3
+          start-timeout = 10
+          EOS
+          cat > /tmp/rn/etc/hinit.d/never.conf <<'EOS'
+          type = process
+          command = /bin/sh -c "exec sleep 30"
+          ready-notification = pipefd:3
+          start-timeout = 2
+          restart = no
+          EOS
+          # HINIT_SOCK 两边都认（服务端和 hinitctl），HINIT_CTL_PATH 只有服务端认
+          export HINIT_DIR=/tmp/rn/etc/hinit.d HINIT_SOCK=/tmp/rn/h.sock \
+                 HINIT_LOG_DIR=/tmp/rn/log
+          ./build/hinit --container > /tmp/rn/h.out 2>&1 &
+          HPID=$!
+          sleep 0.5
+          ./build/hinitctl status slow > /tmp/rn/s1.json 2>&1 || true
+          ./build/hinitctl status never > /dev/null 2>&1 || true
+          cat /tmp/rn/s1.json
+          grep -q '"state":"starting"' /tmp/rn/s1.json \
+            || { echo "::error::还没收到就绪字节就已经不是 starting 了 —— exec 成功被当成了就绪"; kill $HPID; exit 1; }
+          sleep 2.5
+          ./build/hinitctl status slow > /tmp/rn/s2.json 2>&1 || true
+          ./build/hinitctl status never > /tmp/rn/s3.json 2>&1 || true
+          cat /tmp/rn/s2.json; cat /tmp/rn/s3.json
+          grep -q '"state":"up"' /tmp/rn/s2.json \
+            || { echo "::error::写了就绪字节之后没升到 up"; kill $HPID; exit 1; }
+          grep -q '"state":"down"' /tmp/rn/s3.json \
+            || { echo "::error::不写就绪字节的服务没有按 start-timeout 停掉"; kill $HPID; exit 1; }
+          grep -q '"fail":"timeout"' /tmp/rn/s3.json \
+            || { echo "::error::超时停了但 fail 不是 timeout"; kill $HPID; exit 1; }
+          kill $HPID 2>/dev/null || true
+          cat /tmp/rn/h.out
+          grep -q "ready" /tmp/rn/h.out || { echo "::error::日志里没有 ready"; exit 1; }
+          grep -q "ready notification timeout" /tmp/rn/h.out \
+            || { echo "::error::超时日志没说清是就绪超时（和启动脚本超时混在一起）"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝

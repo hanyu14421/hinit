@@ -234,6 +234,34 @@ static void t_limits_keys(void)
     /* pipe 还没实现，必须明确报错而不是悄悄当 journal */
     OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = pipe\n",
                  err, sizeof err) < 0);
+
+    /* ready-notification：pipefd:N | pipevar:NAME */
+    OK(cfg_parse(&cfg, 0, "r", pre, err, sizeof err) == 0);
+    OK(cfg.svcs[0].ready_kind == READY_NONE);
+
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipefd:5\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].ready_kind == READY_FD);
+    OK(cfg.svcs[0].ready_fd == 5);
+
+    /* 0/1/2 是标准流：服务的就绪字节会变成它的 stdout，或者反过来 */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipefd:1\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipefd:abc\n", err, sizeof err) < 0);
+
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipevar:READY_FD\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].ready_kind == READY_ENV);
+    OK(!strcmp(cfg.svcs[0].ready_env, "READY_FD"));
+
+    /* 空名 / 带等号的名字都没法 setenv，必须当场拒 */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipevar:\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = pipevar:A=B\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
+                 "ready-notification = notify\n", err, sizeof err) < 0);
 }
 
 static void t_duration(void)

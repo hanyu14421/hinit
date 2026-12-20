@@ -1,6 +1,7 @@
 #include "svc/svcdef.h"
 #include "core/parse.h"
 #include "svc/svcid.h"
+#include "svc/svclim.h"
 #include "svc/svclex.h"
 #include "core/prim.h"
 
@@ -52,6 +53,8 @@ void svc_prepare(service_t *s)
     s->out_owner_pid    = 0;
     s->out_r            = -1;
     s->out_reg          = 0;
+    s->ready_r          = -1;
+    s->ready_reg        = 0;
     s->out_len          = 0;
     /* 注意这里**不**设 start_timeout_ms 之类的配置默认值。
      * svcmgr_run 在启动时会对每个服务调一次 svc_prepare —— 那是"重置运行时"，
@@ -88,24 +91,6 @@ service_t *svc_find_name(service_t *svcs, int n, const char *name)
 /* 三色 DFS。灰=在栈上，碰到灰就是环。 */
 
 
-
-/* 带位置前缀的错误。fname 为 NULL 时退化成 "line N:"，
- * 这样同一套解析器既能测（无文件）又能报"哪个文件的哪一行"。
- * include 之后行号只在文件内有效，没有文件名就没法定位。 */
-static void perr(char *err, size_t errlen, const char *fname, int lineno,
-                 const char *fmt, ...)
-{
-    if (!err || errlen == 0) return;
-
-    int n = fname ? snprintf(err, errlen, "%s:%d: ", fname, lineno)
-                  : snprintf(err, errlen, "line %d: ", lineno);
-    if (n < 0 || (size_t)n >= errlen) return;
-
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(err + n, errlen - (size_t)n, fmt, ap);
-    va_end(ap);
-}
 
 void svc_log(const service_t *s, const char *fmt, ...)
 {
@@ -203,55 +188,6 @@ void cfg_build_envp(config_t *cfg, int idx)
  * 其余直接进 dep 列表。空值算错 —— "depends-on =" 写成空，本意是"没有依赖"，
  * 那就别写这一行；把空当真会让人以为写了就算数。
  */
-/* rlimit 的一个值：十进制或 unlimited。unlimited 编码成 -2（rlim_t 里就是
- * RLIM_INFINITY），-1 留给"没配" —— 不分开，"我要无限"和"我不管"就是一件事。 */
-static int rlim_value(const char *t, const char *key, const char *which,
-                      const char *fname, int lineno, char *err, size_t errlen, long *out)
-{
-    if (!strcmp(t, "unlimited")) { *out = -2; return 0; }
-    char *e = NULL;
-    const long x = strtol(t, &e, 10);
-    if (!e || *e != '\0' || x < 0) {
-        perr(err, errlen, fname, lineno, "%s 的 %s 非法 '%s'", key, which, t);
-        return -EINVAL;
-    }
-    *out = x;
-    return 0;
-}
-
-/* soft[:hard]，只写一个则两者相同 —— 和 rlimit-nofile 同一套写法。
- * 抽成函数是因为三个键共用；三份复制会各自长歪（这套东西已经有过一次
- * "单位搞反"的先例）。 */
-static int parse_rlim_pair(const char *v, const char *key, long rl[2],
-                           const char *fname, int lineno, char *err, size_t errlen)
-{
-    char soft[32];
-    const char *hard = NULL;
-    const char *colon = strchr(v, ':');
-    const size_t slen = colon ? (size_t)(colon - v) : strlen(v);
-    if (slen == 0 || slen >= sizeof soft) {
-        perr(err, errlen, fname, lineno, "%s 格式：soft[:hard]", key);
-        return -EINVAL;
-    }
-    memcpy(soft, v, slen);
-    soft[slen] = '\0';
-    if (colon && colon[1]) hard = colon + 1;
-
-    long a2;
-    if (rlim_value(soft, key, "soft", fname, lineno, err, errlen, &a2) < 0)
-        return -EINVAL;
-    long b2 = a2;
-    if (hard && rlim_value(hard, key, "hard", fname, lineno, err, errlen, &b2) < 0)
-        return -EINVAL;
-    if (b2 != -2 && a2 != -2 && b2 < a2) {
-        perr(err, errlen, fname, lineno, "%s 的 hard 小于 soft", key);
-        return -EINVAL;
-    }
-    rl[0] = a2;
-    rl[1] = b2;
-    return 0;
-}
-
 static int parse_deps(config_t *cfg, int idx, service_t *s, const char *key,
                       const char *v, const char *fname, int lineno,
                       char *err, size_t errlen)
@@ -405,6 +341,10 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->log_mode         = 0644;
     s->log_uid          = (uid_t)-1;
     s->log_gid          = (gid_t)-1;
+    s->ready_kind       = READY_NONE;
+    s->ready_fd         = -1;
+    s->ready_r          = -1;
+    s->ready_env[0]     = '\0';
     /* 依赖计数归这里清：svc_prepare 只重置运行时，不动配置字段，
      * 所以同一个 config_t 反复 cfg_load_dir 时 ndeps/nbef 会往上累加。
      * 真跑不到（每次进程只 load 一次），但 reload 和测试都在反复 load。 */
@@ -566,7 +506,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                     return -EINVAL;
                 }
             }
-            v = eq;                  /* 指向行尾的 ' ' */
+            v = eq;                  /* 指向行尾的那个空字符（分隔符已被换成 '\0'） */
         } else {
             *eq = '\0';
             lex_rtrim(k);
@@ -925,13 +865,13 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             s->nofile_hard = b;
 
         } else if (!strcmp(k, "rlimit-core")) {
-            if (parse_rlim_pair(v, k, s->rl_core, fname, lineno, err, errlen) < 0)
+            if (svc_parse_rlim(v, k, s->rl_core, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
         } else if (!strcmp(k, "rlimit-data")) {
-            if (parse_rlim_pair(v, k, s->rl_data, fname, lineno, err, errlen) < 0)
+            if (svc_parse_rlim(v, k, s->rl_data, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
         } else if (!strcmp(k, "rlimit-addrspace")) {
-            if (parse_rlim_pair(v, k, s->rl_addr, fname, lineno, err, errlen) < 0)
+            if (svc_parse_rlim(v, k, s->rl_addr, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
 
         } else if (!strcmp(k, "no-new-privs")) {
@@ -950,29 +890,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
 
         } else if (!strcmp(k, "ioprio")) {
-            /* none | idle | realtime:PRIO | best-effort:PRIO，PRIO 0..7。
-             * dinit 的取值表照抄，一个不多一个不少。 */
-            int cls = -1, dat = 0;
-            if (!strcmp(v, "none"))                                      cls = 0;
-            else if (!strcmp(v, "idle"))                                 cls = HINIT_IOPRIO_CLASS_IDLE;
-            else if (!strncmp(v, "realtime:", 9))                        cls = HINIT_IOPRIO_CLASS_RT;
-            else if (!strncmp(v, "best-effort:", 12))                    cls = HINIT_IOPRIO_CLASS_BE;
-            if (cls < 0) {
-                perr(err, errlen, fname, lineno,
-                     "ioprio 只接受 none|idle|realtime:PRIO|best-effort:PRIO，得到 '%s'", v);
+            if (svc_parse_ioprio(v, k, &s->ioprio, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
-            }
-            const char *pp = strchr(v, ':');
-            if (pp) {
-                char *e4 = NULL;
-                const long dv = strtol(pp + 1, &e4, 10);
-                if (!e4 || *e4 != '\0' || dv < 0 || dv > 7) {
-                    perr(err, errlen, fname, lineno, "ioprio 的 PRIO 要 0..7，得到 '%s'", pp + 1);
-                    return -EINVAL;
-                }
-                dat = (int)dv;
-            }
-            s->ioprio = (cls == 0) ? 0 : HINIT_IOPRIO_PRIO_VALUE(cls, dat);
 
         } else if (!strcmp(k, "log-type")) {
             /* file | buffer | pipe | none。pipe 明确拒绝而不是悄悄当 journal：
@@ -1021,6 +940,38 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             if (is_uid) s->log_uid = u;
             else        s->log_gid = g;
+
+        } else if (!strcmp(k, "ready-notification")) {
+            /* pipefd:N | pipevar:NAME。dinit 用管道，不是 sd_notify 的
+             * unix socket —— 没有协议、没有 fd 传递，服务写一个字节就算数。
+             * 正因为这么简单，"就绪前不能算起来"才完全落在状态机上，
+             * 而不是落在某个守护库的实现里。 */
+            if (!strncmp(v, "pipefd:", 7)) {
+                char *e5 = NULL;
+                const long fd = strtol(v + 7, &e5, 10);
+                /* 0/1/2 是标准流：服务往"就绪管道"里写的那一个字节
+                 * 会变成它的 stdout，或者反过来把日志写成就绪信号。 */
+                if (!e5 || *e5 != '\0' || fd < 3 || fd > 1023) {
+                    perr(err, errlen, fname, lineno,
+                         "ready-notification 的 fd 要 3..1023，得到 '%s'", v);
+                    return -EINVAL;
+                }
+                s->ready_kind = READY_FD;
+                s->ready_fd   = (int)fd;
+            } else if (!strncmp(v, "pipevar:", 8)) {
+                const char *nm = v + 8;
+                if (!*nm || strlen(nm) >= sizeof s->ready_env || strchr(nm, '=')) {
+                    perr(err, errlen, fname, lineno,
+                         "ready-notification 的变量名非法 '%s'", nm);
+                    return -EINVAL;
+                }
+                s->ready_kind = READY_ENV;
+                (void)snprintf(s->ready_env, sizeof s->ready_env, "%s", nm);
+            } else {
+                perr(err, errlen, fname, lineno,
+                     "ready-notification 只接受 pipefd:N | pipevar:NAME，得到 '%s'", v);
+                return -EINVAL;
+            }
 
         } else if (!strcmp(k, "smooth-recovery")) {
             if (!strcmp(v, "yes") || !strcmp(v, "true"))       s->smooth = 1;

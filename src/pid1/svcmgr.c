@@ -272,6 +272,30 @@ static void out_register(int ep, service_t *svcs, int n)
     }
 }
 
+/* 就绪管道和输出管道是两件事，所以两张注册表分开 —— 一个服务可能
+ * 只有其中之一。合在一起的话 out_drain 会把就绪字节当日志打出来。 */
+static void ready_register(int ep, service_t *svcs, int n)
+{
+    for (int i = 0; i < n; i++) {
+        service_t *s = &svcs[i];
+        if (s->ready_r < 0 || s->ready_reg) continue;
+        struct epoll_event ev = { .events = EPOLLIN, .data.fd = s->ready_r };
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, s->ready_r, &ev) == 0)
+            s->ready_reg = 1;
+        else if (errno != EEXIST) {
+            close(s->ready_r);
+            s->ready_r = -1;
+        }
+    }
+}
+
+static service_t *svc_by_ready_fd(service_t *svcs, int n, int fd)
+{
+    for (int i = 0; i < n; i++)
+        if (svcs[i].ready_r == fd) return &svcs[i];
+    return NULL;
+}
+
 static service_t *svc_by_out_fd(service_t *svcs, int n, int fd)
 {
     for (int i = 0; i < n; i++)
@@ -613,6 +637,7 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
 
     reconcile(m->svcs, m->n, now);
     out_register(ep, m->svcs, m->n);
+    ready_register(ep, m->svcs, m->n);
 
     while (!stop) {
         int timeout = -1;
@@ -685,10 +710,30 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                 continue;
             }
 
-            /* 管道优先于信号处理：服务"打印完就退出"时，两个事件同一轮到达，
-             * 先收尸会让 out_r 提前失效，最后一行日志就丢了。 */
+            /* 就绪通知：读到任意字节（或者 EOF）都算就绪。
+             *
+             * EOF 也算，这是有意的：服务写完一个字节就关掉写端，是
+             * 最自然的写法；如果只认"读到数据"，一次 read 拿回数据+EOF
+             * 的竞态会让它卡在 STARTING 直到超时 —— 一个正确的服务被
+             * 判成起不来。
+             *
+             * 但 EOF 不能当成"这个服务还活着"的证据：写端关了就关了。
+             * 所以这里只推状态，不管进程 —— 进程死了是 SIGCHLD 的事。 */
             if (outs[i].data.fd != sfd) {
-                service_t *s = svc_by_out_fd(m->svcs, m->n, outs[i].data.fd);
+                service_t *s = svc_by_ready_fd(m->svcs, m->n, outs[i].data.fd);
+                if (s) {
+                    char b[16];
+                    const ssize_t rn = read(s->ready_r, b, sizeof b);
+                    (void)rn;            /* 内容不重要，读到过就是就绪 */
+                    close(s->ready_r);
+                    s->ready_r = -1;
+                    s->ready_reg = 0;
+                    s->start_deadline_ms = 0;
+                    if (s->cur == S_STARTING && state_go(&s->cur, W_READY) == 0)
+                        svc_log(s, "ready");
+                    continue;
+                }
+                s = svc_by_out_fd(m->svcs, m->n, outs[i].data.fd);
                 if (s) out_drain(s);
                 continue;
             }
@@ -747,6 +792,7 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
         }
         reconcile(m->svcs, m->n, now);
         out_register(ep, m->svcs, m->n);
+        ready_register(ep, m->svcs, m->n);
         ctl_expire(ep, now);
     }
 

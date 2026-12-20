@@ -1,5 +1,6 @@
 #ifndef SVCLASS_H
 #define SVCLASS_H
+#include "core/ext.h"
 #include "svc/svcdef.h"
 #include <stddef.h>
 
@@ -23,5 +24,11 @@ int   lex_split(const char *v, char storage[][CFG_MAX_ARG_LEN], char **argv,
 
 /* 行尾注释：引号外的 '#' 起到行尾都丢掉，只有前面是行首或空白才算。 */
 void  lex_strip_comment(char *line);
+
+/* 带位置前缀的错误："fname:lineno: ..."，fname 为 NULL 时退化成 "line N:"。
+ * 这样同一套解析器既能测（没有文件名）又能报"哪个文件的哪一行" ——
+ * include 之后行号只在文件内有效，没有文件名就没法定位。 */
+void  perr(char *err, size_t errlen, const char *fname, int lineno,
+           const char *fmt, ...) PRINTF_FMT(5, 6);
 
 #endif

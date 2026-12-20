@@ -88,6 +88,8 @@ spawn_opts_t spawn_opts_blank(void)
     o.ioprio = -1;
     o.log_uid = (uid_t)-1;
     o.log_gid = (gid_t)-1;
+    o.ready_w = -1;
+    o.ready_fd = -1;
     for (int i = 0; i < 3; i++) { o.rl_soft[i] = -1; o.rl_hard[i] = -1; }
     return o;
 }
@@ -236,22 +238,32 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     char **ep = (char **)envp;
     char lpid[32];
     char lname[96];
-    if (o->listen_fd >= 0) {
+    char rname[64];
+    if (o->listen_fd >= 0 || o->ready_name) {
         size_t n = 0;
         if (envp) while (envp[n]) n++;
-        ep = calloc(n + 4, sizeof *ep);
+        ep = calloc(n + 5, sizeof *ep);
         if (!ep) {
             close(pfd[0]); close(pfd[1]);
             if (op[0] >= 0) { close(op[0]); close(op[1]); }
             return -ENOMEM;
         }
         for (size_t i = 0; i < n; i++) ep[i] = envp[i];
-        ep[n]     = (char *)"LISTEN_FDS=1";
-        snprintf(lname, sizeof lname, "LISTEN_FDNAMES=%s",
-                 o->listen_name ? o->listen_name : "hinit");
-        ep[n + 1] = lname;
-        ep[n + 2] = lpid;            /* 内容在子进程里填 */
-        ep[n + 3] = NULL;
+        if (o->listen_fd >= 0) {
+            ep[n]     = (char *)"LISTEN_FDS=1";
+            snprintf(lname, sizeof lname, "LISTEN_FDNAMES=%s",
+                     o->listen_name ? o->listen_name : "hinit");
+            ep[n + 1] = lname;
+            ep[n + 2] = lpid;        /* 内容在子进程里填 */
+            n += 3;
+        }
+        if (o->ready_name) {
+            /* 先写 "NAME="，号码子进程才知道，补在后面。
+             * 和 lpid 同一个道理：缓冲在 COW 页里，ford 之后两份。 */
+            (void)snprintf(rname, sizeof rname, "%s=", o->ready_name);
+            ep[n++] = rname;
+        }
+        ep[n] = NULL;
     }
 
     pid_t p = fork();
@@ -343,6 +355,28 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
             }
         }
 
+        /* 就绪管道：交给服务，然后让它活到 exec。
+         * 这里必须在输出重定向之后做 —— dup2 到 1/2 的路径会把原来的
+         * fd 关掉，先安置好再被踩就白安置了（虽然实际号码不冲突，
+         * 但顺序依赖不该靠"号码恰好不同"来成立）。 */
+        if (o->ready_w >= 0) {
+            if (o->ready_name) {
+                /* pipevar：号码由我们挑，>= 4 避开 0/1/2 和可能的 3。
+                 * F_DUPFD 不带 CLOEXEC，exec 之后还在 —— 这正是要的。 */
+                const int t = fcntl(o->ready_w, F_DUPFD, 4);
+                if (t < 0) _exit(127);
+                close(o->ready_w);
+                const size_t rl = strlen(rname);
+                (void)snprintf(rname + rl, sizeof rname - rl, "%d", t);
+            } else if (o->ready_fd != o->ready_w) {
+                if (dup2(o->ready_w, o->ready_fd) < 0) _exit(127);
+                close(o->ready_w);
+                (void)fcntl(o->ready_fd, F_SETFD, 0);   /* dup2 已清，这里是兜底 */
+            } else {
+                (void)fcntl(o->ready_fd, F_SETFD, 0);   /* 原号就是目标号：CLOEXEC 得自己清 */
+            }
+        }
+
         /* 投名状必须排在降权之前。cgroup.procs 属于 root，run-as 之后
          * 再写就是 EACCES —— 而这里写失败只是静默跳过，于是笼子看着
          * 建好了（cg_ok = 1），里面一个人都没有：
@@ -394,6 +428,9 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     /* 父进程：等握手。成功则读到 EOF（管道被 exec 关掉），失败则读到 errno。 */
     free(ep == (char **)envp ? NULL : ep);
     close(pfd[1]);
+    /* 就绪管道的写端父进程也不能留：留一份，服务死了读端照样等不到 EOF，
+     * 于是"服务已经没了"看起来像"它还在准备"。 */
+    if (o->ready_w >= 0) close(o->ready_w);
     int e = 0;
     ssize_t n;
     do {
