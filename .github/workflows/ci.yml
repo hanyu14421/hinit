@@ -467,7 +467,7 @@ jobs:
 
       - name: Build
         run: |
-          meson setup build --buildtype=debug -Dwerror=true
+          meson setup build --buildtype=debug -Dwerror=true -Dstatic_binary=true
           meson compile -C build -j"$(nproc)"
 
       # 单测 control.c 的 parse/render 是纯函数，抓不到全局状态。g_conns 那次
@@ -547,6 +547,32 @@ jobs:
             *) echo "::error::拒绝了但没说怎么修"; exit 1 ;;
           esac
 
+      # chroot 是唯一没有可观测命名空间差异的隔离形态：它只换根目录，pid
+      # namespace 还是宿主那个、/proc 还是宿主那份、uid 也没变。没有任何
+      # 特征能"看出来"自己在 chroot 里 —— 这也是 tmoe 为什么要靠 TMOE_CHROOT
+      # 这种自报变量的原因。所以这条路径必须显式 --container，测的就是那个
+      # 显式入口在一个真的换了根的进程里能不能正常起停（以前只用 HINIT_DIR
+      # 模拟过，没有真 chroot）。
+      - name: 真 chroot 里 --container 能起停（没有任何可探测特征）
+        run: |
+          rm -rf /tmp/croot
+          mkdir -p /tmp/croot/etc/hinit.d /tmp/croot/run
+          sudo cp ./build/hinit-static /tmp/croot/hinit
+          printf 'type = process\nrestart = never\ncommand = /hinit --demo 2\n' \
+            > /tmp/croot/etc/hinit.d/x.conf
+          set +e
+          sudo env HINIT_CTL_PATH=/run/h.sock HINIT_LOG_DIR=/run/hlog \
+            /usr/bin/timeout 10 chroot /tmp/croot /hinit --container > /tmp/chroot.log 2>&1
+          echo "exit=$?"
+          set -e
+          sudo cat /tmp/chroot.log
+          sudo grep "容器实例（非 child_reaper）" /tmp/chroot.log > /dev/null \
+            || { echo "::error::chroot 里没认出自己不是 init（也不该认得出来）"; exit 1; }
+          sudo grep "1 个服务" /tmp/chroot.log > /dev/null \
+            || { echo "::error::chroot 里没读到 /etc/hinit.d"; exit 1; }
+          sudo grep "没有 pid namespace 的 1 号身份" /tmp/chroot.log > /dev/null \
+            || { echo "::error::退出语义没讲清楚"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝
@@ -572,6 +598,7 @@ jobs:
             integration.log
             /tmp/procdef.log
             /tmp/proctmoe.log
+            /tmp/chroot.log
             /tmp/proc.log
           if-no-files-found: ignore
 
