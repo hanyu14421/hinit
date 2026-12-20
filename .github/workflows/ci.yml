@@ -780,6 +780,29 @@ jobs:
             || { echo "::error::init 没走停机流程就没了（/stopped 空）—— 它是被打死的，不是自己退的"; \
                  sudo cat rootfs/booted 2>/dev/null || true; exit 1; }
 
+      # 这条不是测 poweroff 对不对，是把这条测试的边界钉在 CI 里。
+      #
+      # Droidspaces 是保活的：init 一死就按启动时的配置重拉，文档里没有关掉
+      # 它的开关。而内核在 pid namespace 里把 poweroff 也降级了
+      # （reboot_pid_ns: RB_POWER_OFF -> SIGINT 发给 init），boot_late 走完
+      # reboot(RB_POWER_OFF) 拿到 0 就 _exit(1)。两件事叠起来，poweroff 在这里
+      # 也变成"重启"。
+      #
+      # 所以这个 job 能证明的只有一句：init 被重拉、且是停干净之后才没的。
+      # reboot 与 poweroff 的语义差异它测不出来，那个只能靠真机/虚拟机。
+      # 将来 Droidspaces 要是改了保活行为，这条会红，提醒回来重看这段。
+      - name: here poweroff is also a restart (that is this test's limit)
+        run: |
+          set -eu
+          before=$(sudo wc -l < rootfs/booted)
+          sudo droidspaces --name=hinit-t run /hinitctl poweroff || true
+          sleep 8
+          after=$(sudo wc -l < rootfs/booted)
+          echo "poweroff: 启动次数 $before -> $after"
+          test "$after" -gt "$before" \
+            || { echo "::error::poweroff 之后容器没被重拉 —— 保活假设不成立了，这条测试的前提要重写"; \
+                 sudo droidspaces --name=hinit-t info || true; exit 1; }
+
       - name: Cleanup
         if: always()
         run: |
