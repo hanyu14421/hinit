@@ -251,6 +251,16 @@ SIGKILL —— 等于把 SIGKILL 推迟了几秒，这个服务从来没有过"�
 | scripted + `sleep 30`，start-timeout 1 秒 | 不再 abort，走同一条路，第 2 次 giving up |
 | scripted + `/bin/true` | 正常 `start script ok -> up` |
 
+**残留限制：自己 `setsid` 的孙子跑不掉。** 组播覆盖的是"留在服务进程组里"的
+后代。孙子要是自己调了 `setsid`，它就换了 pgid，`kill(-pgid)` 打不到它 —— 这个
+服务停掉之后它还在跑，init 既不知道也无从回收（除非 cgroup 在）。dinit 靠
+cgroup 或 `run-in-cgroup` 处理这种情况，hinit 在无 cgroup 时是明确降级：
+日志尾巴会打 `[pgroup: setsid children may survive]`，不假装清干净了。
+
+这不是 C2 引入的，是"进程组当边界"这个选择的固有上限。要真收干净得上
+pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fork 前就注册，
+成本远超收益 —— 用户态 init 在容器里本来就该让容器 runtime 的 cgroup 兜底。
+
 ### C3. hinit 没有的键（按是否计划做区分）
 
 明确不做（沙箱族，见 README）：
