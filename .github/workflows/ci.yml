@@ -721,10 +721,10 @@ jobs:
           # 而这一条要数的正是"重启过几次"。
           sudo mkdir -p rootfs/etc/hinit.d
           # 不用 heredoc：它的内容必须顶格，而顶格会把 run: | 这个块提前结束。
-          printf 'type = oneshot\ncommand = /bin/sh -c "echo boot >> /booted"\n' \
-            | sudo tee rootfs/etc/hinit.d/count.conf > /dev/null
-          printf 'type = process\ncommand = /bin/sleep 600\n' \
-            | sudo tee rootfs/etc/hinit.d/keep.conf > /dev/null
+          # scripted + stop-command 是为了拿到"停机流程跑过"的证据：
+          # /booted 只证明 init 被拉起来，/stopped 才证明它是自己停完再退的。
+          printf 'type = scripted\ncommand = /bin/sh -c "echo boot >> /booted; exec sleep 600"\nstop-command = /bin/sh -c "echo stopped >> /stopped"\n' \
+            | sudo tee rootfs/etc/hinit.d/main.conf > /dev/null
 
       - name: Boot hinit as the container's PID 1
         run: |
@@ -755,6 +755,16 @@ jobs:
           test "$boots" -ge 2 \
             || { echo "::error::容器里的 reboot 没有让 init 重新跑（/booted 只有 $boots 行）"; \
                  sudo droidspaces --name=hinit-t info || true; exit 1; }
+
+          # 关键的一条：/booted 起来两次只能说明容器重启了，说明不了 init 是
+          # 自己停完再退的 —— 被 SIGHUP 默认动作打死也会重启。stop-command
+          # 落过盘，才证明 stop_all 真跑过。
+          sudo cat rootfs/stopped 2>/dev/null || echo "<没有 /stopped>"
+          stopped=$(sudo wc -l < rootfs/stopped 2>/dev/null || echo 0)
+          echo "停机次数: $stopped"
+          test "$stopped" -ge 1 \
+            || { echo "::error::init 没走停机流程就没了（/stopped 空）—— 它是被打死的，不是自己退的"; \
+                 sudo cat rootfs/booted 2>/dev/null || true; exit 1; }
 
       - name: Cleanup
         if: always()

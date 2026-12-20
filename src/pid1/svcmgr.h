@@ -17,6 +17,10 @@
 typedef enum {
     SVCMGR_STOP = 0,      /* SIGTERM：停下来（容器里被 docker stop 走这条） */
     SVCMGR_REBOOT,        /* SIGINT / 控制面 shutdown reboot（Ctrl-Alt-Del 是 SIGINT） */
+    SVCMGR_REBOOT_NS,     /* SIGHUP：pid namespace 里内核把 reboot(2) 降级成发给 init 的
+                           * 信号（reboot_pid_ns 用 SEND_SIG_PRIV，绕过 sigprocmask，
+                           * 屏蔽了也照样送达）。服务已经停干净，调用方不该再调
+                           * reboot(2) —— 那会再收到一个 SIGHUP，死循环。 */
     SVCMGR_POWEROFF,      /* 控制面 shutdown poweroff（断电） */
     SVCMGR_HALT,          /* 控制面 shutdown halt（停机，不断电） */
     SVCMGR_DEMO_DONE,     /* --demo 到时 */

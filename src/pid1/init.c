@@ -14,6 +14,34 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * /proc/self/status 的 NSpid 有几个数：1 个 = 初始 pid namespace（裸机），
+ * 2 个以上 = 在子 namespace 里（容器）。这是用户态唯一能直接读到的
+ * "我在不在 init_pid_ns 里"的证据，不用 mount 任何东西。
+ *
+ * 为什么非要分：裸机上 PID 1 退出等于内核 panic，而容器里 PID 1 退出
+ * 正是 reboot 该做的事。同一个 SIGHUP，两种活法。
+ */
+static int in_child_pidns(void)
+{
+    FILE *f = fopen("/proc/self/status", "re");
+    if (!f) return 0;
+    char line[256];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "NSpid:", 6) != 0) continue;
+        int prev_digit = 0;
+        for (const char *p = line + 6; *p != '\0'; p++) {
+            const int is_digit = (*p >= '0' && *p <= '9');
+            if (is_digit && !prev_digit) n++;
+            prev_digit = is_digit;
+        }
+        break;
+    }
+    fclose(f);
+    return n > 1;
+}
+
 static int count_procs(void)
 {
     DIR *d = opendir("/proc");
@@ -171,10 +199,22 @@ int init_main(void)
     const svcmgr_exit_t r = svcmgr_run(&m);
     fprintf(stderr, "[init] svcmgr exited (%d), shutting down\n", (int)r);
 
+    /* 在子 pid namespace 里收到 SIGHUP，说明有人调了 reboot(2)、内核把它降级
+     * 成发给我们的信号。服务已经停干净了，此时再调 reboot(2) 只会再收到一个
+     * SIGHUP —— 死循环。直接退出，让 namespace 收尾、容器管这一层重拉。
+     * LXC 里 reboot 就是这么走的。
+     *
+     * 裸机上（NSpid 只有一个数）不能退：PID 1 退出 = 内核 panic。那种 SIGHUP
+     * 是"重启"的通用约定，落到下面的 RB_AUTOBOOT。 */
+    if (r == SVCMGR_REBOOT_NS && in_child_pidns()) {
+        fprintf(stderr, "[init] namespace reboot: 服务已停，退出等容器重拉\n");
+        _exit(0);
+    }
+
     /* 默认关机：stop / demo 到期 / 出错全部落到 RB_POWER_OFF。
      * "误重启"比"误关机"难收拾 —— 后者只是停了，前者会带着没修好的问题回来。 */
     int how = RB_POWER_OFF;
-    if (r == SVCMGR_REBOOT)        how = RB_AUTOBOOT;
+    if (r == SVCMGR_REBOOT || r == SVCMGR_REBOOT_NS) how = RB_AUTOBOOT;
     else if (r == SVCMGR_HALT)     how = RB_HALT_SYSTEM;
 
     /* chain-to：关机最后一步不重启，交给另一个程序。

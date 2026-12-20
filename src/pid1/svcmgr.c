@@ -532,6 +532,11 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
     sigaddset(&mask, SIGCHLD);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
+    /* SIGHUP 必须屏蔽。容器里 reboot(2) 被内核降级成发给 init 的 SIGHUP，
+     * 不屏蔽就是默认动作 terminate —— init 被打死，stop_all 一步都不走，
+     * 服务全被 namespace 清理连带杀掉。dinit 作为 system manager 用
+     * sigfillset() 正是为了这个，我们只补 SIGHUP 这一条。 */
+    sigaddset(&mask, SIGHUP);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
         return SVCMGR_ERROR;
 
@@ -697,6 +702,13 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                      * dinit 同样处理：非 system_mgr 时把 SIGINT 当 SIGTERM。 */
                     stop = 1;
                     result = m->is_user ? SVCMGR_STOP : SVCMGR_REBOOT;
+                } else if (si.ssi_signo == SIGHUP) {
+                    /* 子 pid namespace 里的 PID 1 收到 SIGHUP 只有一个来源：
+                     * reboot(2) 被内核降级了。裸机上的 SIGHUP 是"重启"的通用
+                     * 约定（sysvinit 同），退还是真 reboot 由 init.c 看 NSpid
+                     * 决定 —— 这层只表达"有人要我重启"。 */
+                    stop = 1;
+                    result = m->is_user ? SVCMGR_STOP : SVCMGR_REBOOT_NS;
                 } else {
                     stop = 1;
                     result = SVCMGR_STOP;
