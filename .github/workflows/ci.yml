@@ -780,18 +780,13 @@ jobs:
             || { echo "::error::init 没走停机流程就没了（/stopped 空）—— 它是被打死的，不是自己退的"; \
                  sudo cat rootfs/booted 2>/dev/null || true; exit 1; }
 
-      # 这条不是测 poweroff 对不对，是把这条测试的边界钉在 CI 里。
+      # 这一条本来是打算写成"限制声明"的（以为这里测不出 reboot/poweroff 差别），
+      # 结果 CI 直接把它推翻了：poweroff 之后容器真的停了，不是被重拉。
       #
-      # Droidspaces 是保活的：init 一死就按启动时的配置重拉，文档里没有关掉
-      # 它的开关。而内核在 pid namespace 里把 poweroff 也降级了
-      # （reboot_pid_ns: RB_POWER_OFF -> SIGINT 发给 init），boot_late 走完
-      # reboot(RB_POWER_OFF) 拿到 0 就 _exit(1)。两件事叠起来，poweroff 在这里
-      # 也变成"重启"。
-      #
-      # 所以这个 job 能证明的只有一句：init 被重拉、且是停干净之后才没的。
-      # reboot 与 poweroff 的语义差异它测不出来，那个只能靠真机/虚拟机。
-      # 将来 Droidspaces 要是改了保活行为，这条会红，提醒回来重看这段。
-      - name: here poweroff is also a restart (that is this test's limit)
+      # 也就是说 Droidspaces 的保活是有条件的 —— init 被信号杀死才重拉，
+      # 正常 exit 就停容器。它认的正是 systemd 那套协议（"被信号杀死 = 重启，
+      # 退出码 = 关机"），所以这个环境能真的验出 reboot 和 poweroff 的差异。
+      - name: poweroff stops the container (and that separates reboot from poweroff)
         run: |
           set -eu
           b_before=$(sudo wc -l < rootfs/booted)
@@ -802,16 +797,24 @@ jobs:
           s_after=$(sudo wc -l < rootfs/stopped 2>/dev/null || echo 0)
           echo "poweroff: 启动 $b_before -> $b_after，停机 $s_before -> $s_after"
 
-          # init 这边必须再走一遍停机流程：poweroff 在容器里应该是"停干净再 exit"，
-          # 不是"调 reboot(2) 被内核降级成 SIGINT 打死"。
+          # 1) init 这边必须走完停机流程，而不是调 reboot(2) 被降级成 SIGINT 打死
           test "$s_after" -gt "$s_before" \
             || { echo "::error::poweroff 没有走停机流程"; sudo cat rootfs/stopped 2>/dev/null || true; exit 1; }
 
-          # 而容器这边照样会被保活拉起来 —— 这是 Droidspaces 的选择，不是我们的。
-          # 它一变，这条测试的前提就得重写。
-          test "$b_after" -gt "$b_before" \
-            || { echo "::error::poweroff 之后容器没被重拉 —— 保活假设不成立，这条测试的前提要重写"; \
+          # 2) 容器不能被重拉 —— 这正是 reboot 和 poweroff 在这个环境里唯一可观测的
+          #    差别：reboot 让 init 被信号杀死（容器管理器重拉），poweroff 让 init
+          #    正常退出（容器管理器停容器）。两条一起过，才说明协议两边都对。
+          test "$b_after" -eq "$b_before" \
+            || { echo "::error::poweroff 之后容器又起来了，说明它把正常退出当成重启了"; \
                  sudo droidspaces --name=hinit-t info || true; exit 1; }
+
+          # 3) 而且它现在确实不在了
+          if sudo droidspaces --name=hinit-t info > /dev/null 2>&1; then
+            echo "::error::poweroff 之后容器还在跑"
+            sudo droidspaces --name=hinit-t info || true
+            exit 1
+          fi
+          echo "容器已停，reboot 与 poweroff 在这个环境里是可区分的"
 
       - name: Cleanup
         if: always()
