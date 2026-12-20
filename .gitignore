@@ -3,3 +3,6 @@ build-*/
 .ninja_deps
 .ninja_log
 compile_commands.json
+
+# 导出产物，别被 git add -A 顺手收进来
+hinit-dinit-compat.tar.gz
