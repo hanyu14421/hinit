@@ -105,6 +105,13 @@ static void reap_until_quiet(int max_ms)
 
 NORETURN static void boot_late(int cmd)
 {
+    /* 容器判断必须放在任何 umount 之前。in_child_pidns() 读的是
+     * /proc/self/status，而下面的 prim_umount_all() 连 /proc 一起卸
+     * （它只放过 / 一个挂载点），卸完再读就是 fopen 失败、返回 0，
+     * 于是容器分支整个不执行 —— 而外面看容器照样停了，分辨不出走的哪条。
+     * 这个顺序错了一次，CI 是绿的。 */
+    const int in_container = in_child_pidns();
+
     const int before = count_procs();
 
     /* 孤儿兜底：只有 PID 1 能这么干（内核排除自己）。
@@ -120,12 +127,21 @@ NORETURN static void boot_late(int cmd)
     fprintf(stderr, "[init] procs %d -> %d\n", before, after);
 
     /* 卸载非根文件系统：必须在 kill 之后（进程还开着文件会 EBUSY）、
-     * sync 之前（数据要落到即将卸掉的设备上）。 */
-    const int unmounted = prim_umount_all();
-    if (unmounted < 0)
-        fprintf(stderr, "[init] warn: 读 mounts 失败（%d），跳过 umount\n", unmounted);
-    else
-        fprintf(stderr, "[init] unmounted %d filesystems\n", unmounted);
+     * sync 之前（数据要落到即将卸掉的设备上）。
+     *
+     * 容器里整段跳过。/proc、/sys、宿主 bind 进来的目录都是宿主机级的：
+     * 卸得掉的（比如 /tmp 的独立挂载）会拆掉别人在用的东西，卸不掉的
+     * （/proc 自己还在用）只是徒劳。systemd 的 shutdown.c 就是
+     * need_umount = !in_container，容器停的时候交给容器管理器统一回收。 */
+    if (!in_container) {
+        const int unmounted = prim_umount_all();
+        if (unmounted < 0)
+            fprintf(stderr, "[init] warn: 读 mounts 失败（%d），跳过 umount\n", unmounted);
+        else
+            fprintf(stderr, "[init] unmounted %d filesystems\n", unmounted);
+    } else {
+        fprintf(stderr, "[init] in container: 跳过 umount，留给容器管理器\n");
+    }
 
     sync();
 
@@ -148,8 +164,13 @@ NORETURN static void boot_late(int cmd)
      * reboot 不一样：那边必须真的调 reboot(2)，因为那是容器管理器唯一能
      * 读到"有人要重启"的方式（systemd 同段注释："For reboots we stick to
      * reboot(), since that is how the container manager learns"）。 */
-    if (cmd != RB_AUTOBOOT && in_child_pidns()) {
+    if (cmd != RB_AUTOBOOT && in_container) {
         fprintf(stderr, "[init] in container: 不调 reboot(0x%x)，退出交给容器管\n", cmd);
+        /* 留痕。容器里 init 的退出码外面看不见，只有写盘才分得出走的是
+         * "正常退出"还是"调 reboot(2) 被降级成 SIGINT 打死"——
+         * 后者在容器管理器看来同样是容器停了。 */
+        if (prim_write_str("/container-exit", "clean\n") < 0)
+            fprintf(stderr, "[init] warn: 写 /container-exit 失败（%s）\n", strerror(errno));
         _exit(0);
     }
 
