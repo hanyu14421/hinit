@@ -444,7 +444,10 @@ jobs:
               # 主进程是 sleep 301，孙进程自己 setsid 逃出进程组：
               #   kill(-pgid) 打不到它，只有 cgroup.kill 能。
               # 这就是"脱离进程组的后代"那个问题的实测。
-              printf "type = process\ncommand = /bin/sh -c \"setsid /bin/sleep 299 & exec /bin/sleep 301\"\n" \
+              # stop-timeout 必须显式设短。默认 10 秒，而下面的断言在 stop
+              # 之后 3 秒就检查 —— 上一版没设，于是每轮都在宽限期里看到逃逸者
+              # 还活着，把"还没到点"误报成"cgroup 没生效"。
+              printf "type = process\nstop-timeout = 1\ncommand = /bin/sh -c \"setsid /bin/sleep 299 & exec /bin/sleep 301\"\n" \
                 > /etc/hinit.d/c.conf
               exec /src/build/hinit
             '
@@ -507,7 +510,8 @@ jobs:
           docker exec hinit-pid1 ps -o pid,ppid,pgid,args -p "$pid" || true
 
           docker exec hinit-pid1 /src/build/hinitctl stop c
-          sleep 2
+          # 宽限期 1 秒（见 c.conf），再加 SIGKILL 和收尸的时间。3 秒够。
+          sleep 3
 
           # /proc/<pid> 在僵尸身上也还在，所以不能只测目录存不存在 ——
           # 那会把"杀了但没回收"当成通过。三种结局必须分开：
