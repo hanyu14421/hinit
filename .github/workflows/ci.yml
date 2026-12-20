@@ -685,8 +685,11 @@ jobs:
           echo "download: http=$code size=$(wc -c < ds.tar.gz 2>/dev/null || echo 0)"
           test "$code" = "200" || { echo "::error::下载失败 http=$code"; exit 1; }
           tar -xzf ds.tar.gz
-          bin="$(find . -maxdepth 2 -path '*x86_64/droidspaces' -type f | head -1)"
-          test -n "$bin"
+          # 解出来是 <顶层目录>/x86_64/droidspaces，三层；maxdepth 2 找不着，
+          # 而 set -e 下那只是一行没有输出的 exit 1。
+          bin="$(find . -type f -path '*x86_64/droidspaces' | head -1)"
+          echo "bin: ${bin:-<none>}"
+          test -n "$bin" || { echo "::error::tar 里没有 x86_64/droidspaces"; find . -maxdepth 3 | head -20; exit 1; }
           sudo install -m 755 "$bin" /usr/local/bin/droidspaces
           droidspaces version || true
 
