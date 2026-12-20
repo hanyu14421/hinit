@@ -710,21 +710,20 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
                     stop = 1;
                     result = m->is_user ? SVCMGR_STOP : SVCMGR_REBOOT;
                 } else if (si.ssi_signo == SIGHUP) {
-                    /* SIGHUP 一共有三种意思，按宿主分。
+                    /* SIGHUP 只有两种意思，按宿主分。
                      *
-                     * systemd 只认第一种，靠的是"reboot 之前 PID 1 已经 reexec
-                     * 成 systemd-shutdown，那个进程不设 handler"——它自己从概率
-                     * 上躲开了后两种。我们单进程没有那次 reexec，只能显式分。 */
+                     * 这里曾经有第三种：以为容器里 reboot(2) 会被内核降级成
+                     * 发给 init 的 SIGHUP，于是收到 SIGHUP 就当重启。那是错的。
+                     * reboot_pid_ns() 的实体是
+                     *     pid_ns->reboot = SIGHUP;  do_exit(0);
+                     * 调用者就是我们自己，当场就退出了，SIGHUP 永远投递不到
+                     * 用户态；它只是被记进 pid_ns->reboot，等 namespace 收尾时
+                     * 由 zap_pid_ns_processes 改写成 group_exit_code，留给容器
+                     * 管理器的 waitpid 看。那条分支和它的判据一起删掉了。 */
                     if (m->is_user) {
                         /* 用户实例：终端挂断，人想的是"别跑了" */
                         stop = 1;
                         result = SVCMGR_STOP;
-                    } else if (m->in_child_pidns) {
-                        /* 子 pid namespace：reboot(2) 被内核降级成发给 init 的
-                         * SIGHUP（reboot_pid_ns 用 SEND_SIG_PRIV 发，绕过
-                         * sigprocmask —— 屏蔽只是让我们有机会处理它，不是躲开它） */
-                        stop = 1;
-                        result = SVCMGR_REBOOT_NS;
                     } else {
                         /* 裸机：SIGHUP 是 reload，不是重启。sysvinit 用它重读
                          * inittab，systemd 用它重载配置。当成重启是劫持。 */

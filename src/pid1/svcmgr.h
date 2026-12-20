@@ -17,10 +17,6 @@
 typedef enum {
     SVCMGR_STOP = 0,      /* SIGTERM：停下来（容器里被 docker stop 走这条） */
     SVCMGR_REBOOT,        /* SIGINT / 控制面 shutdown reboot（Ctrl-Alt-Del 是 SIGINT） */
-    SVCMGR_REBOOT_NS,     /* SIGHUP：pid namespace 里内核把 reboot(2) 降级成发给 init 的
-                           * 信号（reboot_pid_ns 用 SEND_SIG_PRIV，绕过 sigprocmask，
-                           * 屏蔽了也照样送达）。服务已经停干净，调用方不该再调
-                           * reboot(2) —— 那会再收到一个 SIGHUP，死循环。 */
     SVCMGR_POWEROFF,      /* 控制面 shutdown poweroff（断电） */
     SVCMGR_HALT,          /* 控制面 shutdown halt（停机，不断电） */
     SVCMGR_DEMO_DONE,     /* --demo 到时 */
@@ -40,9 +36,6 @@ typedef struct {
      * 同一个 svcmgr，跑在用户会话里：不是 PID 1、不碰 mount、不关机。
      * 路径必须能改，否则一个用户实例会和系统实例抢 /run/hinit.sock。 */
     int          is_user;
-    /* 由调用方填：自己在不在子 pid namespace 里。只有它能区分
-     * "SIGHUP 是内核把 reboot(2) 降级了"和"裸机上有人 kill -HUP 1"。 */
-    int          in_child_pidns;
     const char  *sock_path;   /* NULL = 用 HINIT_CTL_PATH */
     const char  *log_dir;     /* NULL = 用 HINIT_LOG_DIR */
     const char  *log_path;    /* NULL = 用 HINIT_LOG_PATH */

@@ -150,25 +150,33 @@ NORETURN static void boot_late(int cmd)
 
     sync();
 
-    /* 容器里 poweroff/halt 不能调 reboot(2)：内核会把它也降级成信号发给 init
-     * （reboot_pid_ns: RB_POWER_OFF/RB_HALT_SYSTEM -> SIGINT），于是"关机"
-     * 变成"init 被信号打死"，而容器管理器是按死法区分两者的 —— 被信号杀死
-     * 算重启。关机就永远关不掉，只会一直重启。
+    /* 容器里 poweroff/halt 不能调 reboot(2)。
      *
-     * 这是实打实踩出来的：systemd v262 的 src/shutdown/shutdown.c 只有
-     * arg_verb == "exit" 才 return arg_exit_code，poweroff 照旧落到
-     * reboot(cmd)，所以在 Droidspaces 里 poweroff 的日志停在 "Powering off."
-     * 然后容器又起来了。main 分支已经改了条件：
+     * reboot(2) 进了子 pid namespace 就不走"关机"了，它走 reboot_pid_ns()
+     * （kernel/pid_namespace.c）：
+     *     pid_ns->reboot = SIGINT;   // RB_POWER_OFF / RB_HALT_SYSTEM
+     *     send_sig(SIGKILL, pid_ns->child_reaper, 1);
+     *     do_exit(0);
+     * 也就是先立一份遗嘱、再当场把自己 do_exit 掉。容器管理器 waitpid 拿到
+     * WTERMSIG == SIGINT，按它的约定读作"要重启"—— 于是"关机"变成无限重启，
+     * 永远关不掉。
+     *
+     * 注意这里不是"被 SIGINT 打死"：SIGINT 从未投递到我们身上。是我们自己
+     * do_exit，SIGINT 只是留给父进程看的那一行遗嘱。
+     *
+     * 这是实打实踩出来的：systemd v262 的 shutdown.c 只有 arg_verb == "exit"
+     * 才 return arg_exit_code，poweroff 照旧落到 reboot(cmd)，在 Droidspaces
+     * 里日志停在 "Powering off." 然后容器又起来了。main 分支改了判据：
      *   if (in_container && IN_SET(cmd, RB_POWER_OFF, RB_HALT_SYSTEM)) {
      *           log_info("Exiting container.");
      *           return arg_exit_code;
      *   }
-     * 注释原话是 "so that our exit status is propagated to the container manager"。
-     * 我们跟新的。
+     * 原话是 "so that our exit status is propagated to the container manager"。
+     * 我们跟新的：正常退出，不碰 reboot(2)。
      *
-     * reboot 不一样：那边必须真的调 reboot(2)，因为那是容器管理器唯一能
-     * 读到"有人要重启"的方式（systemd 同段注释："For reboots we stick to
-     * reboot(), since that is how the container manager learns"）。 */
+     * reboot 相反，必须真调 reboot(2)：那份遗嘱（RB_AUTOBOOT -> SIGHUP）正是
+     * 容器管理器唯一能读到"有人要重启"的通道（systemd 同段注释："For reboots
+     * we stick to reboot(), since that is how the container manager learns"）。 */
     if (cmd != RB_AUTOBOOT && in_container) {
         fprintf(stderr, "[init] in container: 不调 reboot(0x%x)，退出交给容器管\n", cmd);
         /* 留痕。容器里 init 的退出码外面看不见，只有写盘才分得出走的是
@@ -179,6 +187,11 @@ NORETURN static void boot_late(int cmd)
         _exit(0);
     }
 
+    /* 这一行下面的代码在正常路径上是走不到的：子 pid namespace 里
+     * reboot_pid_ns() 直接 do_exit(0)；裸机上只要有 CAP_SYS_BOOT 也不返回。
+     * 唯一能返回的是没权限，errno == EPERM（docker 里 reboot(2) 就是
+     * -EPERM，因为那不是 child_reaper）。那就退出去，把控制权交回
+     * 容器管理器 / 调用方，别停在半死状态。 */
     if (reboot(cmd) < 0) {
         const int e = errno;
         fprintf(stderr, "[init] reboot(0x%x) failed: %s\n", cmd, strerror(e));
@@ -246,7 +259,7 @@ int init_main(void)
     svcmgr_t m = { .svcs = svcs, .n = n, .demo_sec = demo,
                    .cfg = have_cfg ? &cfg : NULL,
                    .cfg_dir = cdir,
-                   .in_child_pidns = in_child_pidns() };
+                   };
     const svcmgr_exit_t r = svcmgr_run(&m);
     fprintf(stderr, "[init] svcmgr exited (%d), shutting down\n", (int)r);
 
@@ -257,40 +270,10 @@ int init_main(void)
      *
      * 裸机上（NSpid 只有一个数）不能退：PID 1 退出 = 内核 panic。那种 SIGHUP
      * 是"重启"的通用约定，落到下面的 RB_AUTOBOOT。 */
-    if (r == SVCMGR_REBOOT_NS && in_child_pidns()) {
-        /* 容器里 reboot 的协议，systemd 在 src/shutdown/shutdown.c 里说得很直白：
-         *   "For reboots we stick to reboot(), since that is how the container
-         *    manager learns that a reboot was requested."
-         * 容器管理器靠 init 的死法区分两件事：被信号杀死 = 重启，正常退出 = 关机。
-         * （systemd 对 poweroff/halt 就是直接 return arg_exit_code，不调 reboot()。）
-         *
-         * 所以这里不能 _exit(0) —— 那在 LXC 里是关机。必须真的调 reboot(2)，
-         * 让内核按 namespace 语义再发一个 SIGHUP 回来，然后按默认动作死掉。
-         *
-         * 而我们刚才是靠屏蔽 SIGHUP 才活到这一步的，得先把这层保护主动拆掉：
-         * 恢复 SIG_DFL、解除屏蔽。systemd 是靠 PID 1 reexec 成 systemd-shutdown
-         * 顺带丢掉 handler 做到同一件事 —— 我们单进程没有那次 reexec，只能自己拆。 */
-        struct sigaction dfl;
-        memset(&dfl, 0, sizeof dfl);
-        dfl.sa_handler = SIG_DFL;
-        sigemptyset(&dfl.sa_mask);
-        (void)sigaction(SIGHUP, &dfl, NULL);
-        sigset_t un;
-        sigemptyset(&un);
-        sigaddset(&un, SIGHUP);
-        (void)sigprocmask(SIG_UNBLOCK, &un, NULL);
-        sync();
-        (void)reboot(RB_AUTOBOOT);
-        /* 走到这里说明内核没有降级（我们其实不在子 namespace 里），
-         * 或者 reboot 被拒。不管哪种，服务已经停完，退出把控制权交回去。 */
-        fprintf(stderr, "[init] namespace reboot: reboot(2) 返回了，退出兜底\n");
-        _exit(0);
-    }
-
     /* 默认关机：stop / demo 到期 / 出错全部落到 RB_POWER_OFF。
      * "误重启"比"误关机"难收拾 —— 后者只是停了，前者会带着没修好的问题回来。 */
     int how = RB_POWER_OFF;
-    if (r == SVCMGR_REBOOT || r == SVCMGR_REBOOT_NS) how = RB_AUTOBOOT;
+    if (r == SVCMGR_REBOOT) how = RB_AUTOBOOT;
     else if (r == SVCMGR_HALT)     how = RB_HALT_SYSTEM;
 
     /* chain-to：关机最后一步不重启，交给另一个程序。
