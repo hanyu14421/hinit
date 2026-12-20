@@ -35,6 +35,14 @@ uint64_t pilot_backoff_ms(const service_t *s);
  * 结果同一份配置在"普通崩溃"和"启动超时"两条路上表现不一致。 */
 int      pilot_restart_over_limit(service_t *s, uint64_t now);
 
+/* STOPPING 落 DOWN 之后结算"上一次停"。只有 stop_cause == SC_START_TIMEOUT
+ * 才记账，其余（人为停、依赖没了）不动重启预算。
+ *
+ * 导出是给测试用的：幂等性是这块的全部要害（DOWN 之后每轮 reconcile 都会
+ * 走到这里），而它只靠"结算完把 cause 清成 SC_NONE"保证一次。没有测试锁着，
+ * 下次有人重排这段顺序就会变成每轮自增，`restart-limit-count` 静默失效。 */
+void     sched_settle_stop(service_t *s, uint64_t now);
+
 /* 进程/组是否还有活口；硬杀整个组。
  * 这两个给 reconcile 的 SIGKILL 兜底用 —— 宽限期到了没人处理 SIGCHLD，
  * 只有协调循环自己能补这一刀，所以不能藏在 pilot.c 里当 static。 */

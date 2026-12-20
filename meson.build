@@ -126,6 +126,13 @@ test_sock = executable('test_sock',
 test('sock', test_sock, suite: 'unit')
 
 test('state', test_state, suite: 'unit')
+
+test_sched = executable('test_sched',
+  'tests/test_sched.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
+  'src/svc/sched.c', 'src/svc/pilot.c', 'src/core/prim.c', 'src/core/state.c',
+  'src/core/cgroup.c',
+  include_directories: inc)
+test('sched', test_sched, suite: 'unit')
 test('config', test_config, suite: 'unit')
 
 test_syntax = executable('test_syntax',

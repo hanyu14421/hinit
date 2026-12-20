@@ -136,7 +136,7 @@ static void signal_service(service_t *s, int sig)
     if (s->pid > 0) (void)prim_kill(s->pid, sig);
 }
 
-static void stop_settled(service_t *s, uint64_t now)
+void sched_settle_stop(service_t *s, uint64_t now)
 {
     if (s->stop_cause != SC_START_TIMEOUT) return;
     s->stop_cause = SC_NONE;            /* 结算过就不再算第二次 */
@@ -172,7 +172,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  * 的这个 switch，边缘检测会漏掉它们。stop_cause 是持久标记，落 DOWN
                  * 之后还在，所以在这里按它结算，六个出口一处不漏。 */
                 if (s->stop_cause == SC_START_TIMEOUT)
-                    stop_settled(s, now);
+                    sched_settle_stop(s, now);
 
                 if (s->desired != D_UP || s->settled || now < s->next_ms)
                     break;
