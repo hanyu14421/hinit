@@ -107,7 +107,10 @@ int proc_is_trustworthy(void)
      * /proc，1、2、3 全过，而 /proc/self/cgroup 确实是宿主的路径。这一条
      * 靠 cgroup 自己兜 —— 写不进去就降级，不靠这里猜。 */
     FILE *sf = fopen("/proc/self/status", "re");
-    if (!sf) return 0;
+    if (!sf) {
+        g_proc_why = "读不到 /proc/self/status：procfs 不完整，或者 /proc 根本不是 procfs";
+        return 0;
+    }
     char line[256];
     long tracer = -1;
     while (fgets(line, sizeof line, sf)) {
