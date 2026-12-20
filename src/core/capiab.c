@@ -1,13 +1,40 @@
 #include "core/capiab.h"
 
 #include <errno.h>
-#include <linux/capability.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+/* 内核 UAPI 里 capset 的那两个结构，自己写而不是 include
+ * <linux/capability.h>：Chimera Linux 的 musl 环境不装 linux UAPI 头，
+ * 而这里只需要三个常量和一个结构 —— 都是内核 ABI 的固定值，写死比依赖
+ * 一个可选的头文件可靠。名字故意不带 __user_ 前缀，免得和 glibc 的
+ * <sys/capability.h> 撞上。 */
+struct cap_hdr {
+    uint32_t version;
+    int32_t  pid;
+};
+struct cap_data {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+};
+#define CAP_VERSION_3 0x20080522u
+
+/* 这几个 prctl 在 musl 的 <sys/prctl.h> 里不一定有；glibc 有，所以要
+ * #ifndef 保护，两边的值都是同一个 ABI。 */
+#ifndef PR_CAPBSET_DROP
+#define PR_CAPBSET_DROP 24
+#endif
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#endif
+#define CAP_AMBIENT_IS_SET   1
+#define CAP_AMBIENT_RAISE    2
+#define CAP_AMBIENT_CLEAR_ALL 4
 
 /* 位号 → 名字。下标就是位号，顺序不能乱（内核定义的）。
  * 表尾之后的部分（新内核新加的 cap）认不出来时明确报"内核不认识这个名字"，
@@ -196,8 +223,8 @@ int caps_parse(const char *text, caps_iab_t *iab, int plus, char *err, size_t er
 
 static int set_inheritable(uint64_t inh)
 {
-    struct __user_cap_header_struct hdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
-    struct __user_cap_data_struct d[2];
+    struct cap_hdr hdr = { CAP_VERSION_3, 0 };
+    struct cap_data d[2];
     if (syscall(SYS_capget, &hdr, d) < 0) return errno;
     /* permitted 和 effective 原样写回：capset 不能新增 permitted，写回原值
      * 等于不动；而 inheritable 只能是 permitted 的子集，所以这里不会 EPERM。 */
@@ -230,14 +257,14 @@ int caps_apply(const caps_iab_t *iab)
     /* 先清空再抬：ambient 是跨 exec 保留的，父进程若已经有某位，
      * 不清的话会留下配置里没写的能力 —— 这不是"多给一点"，是给了
      * 一个没人声明过的东西。 */
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
+    if (prctl(PR_CAP_AMBIENT, CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
         /* 老内核（< 4.3）没有 ambient：只要没要求抬，就不算错。 */
         if (iab->amb == 0 && errno == EINVAL) return 0;
         if (errno != EINVAL) return errno;
     }
     for (int c = 0; c <= 63; c++) {
         if (!(iab->amb & (1ULL << c))) continue;
-        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0) < 0) return errno;
+        if (prctl(PR_CAP_AMBIENT, CAP_AMBIENT_RAISE, c, 0, 0) < 0) return errno;
     }
     return 0;
 }
