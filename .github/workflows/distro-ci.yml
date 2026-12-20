@@ -49,7 +49,14 @@ jobs:
             chimeralinux/chimera:latest sh -euc '
             test "$(uname -m)" = "${{ matrix.arch }}"
             echo "container: $(uname -m)"
-            apk add --no-cache clang meson ninja musl-devel pkgconf
+            apk add --no-cache clang meson ninja musl-devel pkgconf binutils
+
+            # 这些是脚本后半段真正用到的，缺了就会在几十行之后以一句
+            # "exit code 1" 的形式炸掉，看不出缺的是什么。先问清楚。
+            for t in clang meson ninja readelf cmp; do
+              command -v "$t" >/dev/null 2>&1 \
+                || { echo "::error::缺命令：$t"; exit 1; }
+            done
 
             # 这个发行版没有 GNU 工具链。跑得通就说明没有偷偷依赖 gcc。
             if command -v gcc >/dev/null 2>&1; then
@@ -72,8 +79,10 @@ jobs:
             echo "::group::static link on musl"
             CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true
             CC=clang meson compile -C bdir/static hinit-static
+            test -x bdir/static/hinit-static \
+              || { echo "::error::hinit-static 没编出来"; ls -l bdir/static/ || true; exit 1; }
             if readelf -l bdir/static/hinit-static | grep -q INTERP; then
-              echo "期望静态二进制，却有解释器" >&2
+              echo "::error::期望静态二进制，却有解释器"
               exit 1
             fi
             echo "static: no PT_INTERP"
@@ -82,10 +91,29 @@ jobs:
             # musl 没有 NSS 动态模块，run-as 必须走本地文件解析
             mkdir -p /tmp/u/run /tmp/u/cfg
             printf 'type = oneshot\ncommand = /bin/true\n' > /tmp/u/cfg/a.conf
+            # 不依赖 timeout：chimera 不保证有 coreutils 那套。
+            # 原来的 `timeout 8 ... || true` 一旦 timeout 不存在，127 被 || true
+            # 吃掉、backend.log 是空的，然后下面那句 grep 才失败 —— 报出来的是
+            # "exit code 1"，真正的原因（缺 timeout）却在几十行之前，没人看得见。
             HINIT_DIR=/tmp/u/cfg XDG_RUNTIME_DIR=/tmp/u/run \
-              timeout 8 ./bdir/debug/hinit --user > backend.log 2>&1 || true
+              ./bdir/debug/hinit --user > backend.log 2>&1 &
+            hpid=$!
+            sleep 2
+            kill "$hpid" 2>/dev/null || true
+            wait "$hpid" 2>/dev/null || true
             cat backend.log
-            grep -q "run-as 后端: file" backend.log
+            test -s backend.log || { echo "::error::backend.log 是空的，hinit --user 没起来"; exit 1; }
+            # 这行以前被外层的 `| tee` 吞掉退出码，一直是假绿 ——
+            # 现在 defaults 加了 pipefail 才露出来。所以失败时必须把现场打出来，
+            # 否则 annotation 里只剩一句 "exit code 1"，等于没信息。
+            if ! grep -q "run-as 后端: file" backend.log; then
+              echo "::error::hinit --user 在 chimera 里没打出 'run-as 后端: file'"
+              echo "--- backend.log 全文 ---"
+              cat backend.log
+              echo "--- 当前目录 ---"
+              ls -l bdir/debug/hinit || true
+              exit 1
+            fi
 
             ./checks/checks.sh .
             ./checks/layers.sh src
@@ -280,12 +308,20 @@ jobs:
           #   location: https, https://sgp1mirror01.do.images.../rootfs.tar.xz
           # 逗号前那个裸 "https" 会被 curl -L 当成相对 URL，拼成 414 的死循环。
           # 所以显式取最后一个逗号后的地址，自己跟。
-          loc=$(curl -fsSI "https://images.linuxcontainers.org${path}rootfs.tar.xz" \
-            | sed -n 's/^[Ll]ocation: //p' | tr -d '\r')
-          test -n "$loc" || { echo "::error::拿不到 rootfs 的 location"; exit 1; }
-          url=$(echo "$loc" | awk -F', ' '{print $NF}')
-          case "$url" in https://*) ;; *) echo "::error::不像 URL: $url"; exit 1 ;; esac
-          echo "mirror: $url"
+          # 302 不是必然的：有的 CDN 节点会把 rootfs.* 直接 200 掉（开发机上是
+          # 302，runner 上就不一定 —— 第一次跑就是这么挂的）。所以 location
+          # 只在"确实给了"的时候才用，没有就还打原来那个地址。
+          url="https://images.linuxcontainers.org${path}rootfs.tar.xz"
+          loc=$(curl -fsSI "$url" | sed -n 's/^[Ll]ocation: //p' | tr -d '\r' || true)
+          if [ -n "$loc" ]; then
+            cand=$(echo "$loc" | awk -F', ' '{print $NF}')
+            case "$cand" in
+              https://*) url="$cand"; echo "被 302 到 mirror: $url" ;;
+              *) echo "location 不像 URL，忽略：$loc" ;;
+            esac
+          else
+            echo "没有 302，直接取原地址"
+          fi
 
           curl -fsSL "$url" -o rootfs.tar.xz
           file rootfs.tar.xz
