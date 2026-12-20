@@ -171,10 +171,19 @@ hinit:  直接判 S_FAILED
 dinit 的路径给了服务一个"启动太慢，收手吧"的机会；hinit 直接宣布失败，
 服务进程还在跑，要靠后续 stop 兜。
 
-没做是因为它要动状态机：`W_START_EXPIRED: S_UP → S_FAILED` 这条边得改成
-先走 `S_STOPPING`，而 `S_STOPPING` 的退出条件是"进程没了"，不是"超时到了"。
-需要一个新理由（`W_START_EXPIRED` 在 `S_STOPPING` 下的语义）+ 一条新边，
-不是一行代码的事。
+没做的理由，写细一点，免得下次又把它当成一条边的事：
+
+改边本身不难（`X(W_START_EXPIRED, S_UP, S_FAILED)` → `S_STOPPING`），难的是
+**停完之后怎么办**。现在超时路径自带重试语义：`restarts++`、按 `pilot_backoff_ms()`
+排 `next_ms`、`restart == RS_NEVER` 或到上限就 `W_GAVE_UP` 落 DOWN。改成先
+STOPPING 之后，落 DOWN 时 `desired` 还是 UP，reconcile 下一轮立刻重拉 ——
+退避没了，`restart = never` 的 oneshot 超时后会被无限重拉，正是"永不重启"被
+悄悄改成"一直重启"的那个坑。
+
+所以要么在 S_STOPPING 里记住"这次停是因为启动超时"，落 DOWN 后按退避重试或
+放弃；要么把重试决策挪到 reconcile 层。两条都是新机制，不是修 bug，得单独
+设计。dinit 那边是 `service_record::stopping` 里带着 `will_restart` 的标志位，
+跟我们 5 态 + 2 值 desired 的模型不是一回事。
 
 ### C3. hinit 没有的键（按是否计划做区分）
 
