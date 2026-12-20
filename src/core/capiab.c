@@ -268,3 +268,89 @@ int caps_apply(const caps_iab_t *iab)
     }
     return 0;
 }
+
+/* ---- securebits ---- */
+
+/* 内核的 SECBIT_* 位。musl 的头里没有这些，值来自 <linux/securebits.h>，
+ * 是 ABI 常量。 */
+#define SB_NOROOT                   (1u << 0)
+#define SB_NOROOT_LOCKED            (1u << 1)
+#define SB_NO_SETUID_FIXUP          (1u << 2)
+#define SB_NO_SETUID_FIXUP_LOCKED   (1u << 3)
+#define SB_KEEP_CAPS                (1u << 4)
+#define SB_KEEP_CAPS_LOCKED         (1u << 5)
+
+#ifndef PR_SET_SECUREBITS
+#define PR_SET_SECUREBITS 28
+#endif
+
+/* dinit 只认这三族。别的位（NO_CAP_AMBIENT_RAISE）不开放：那个位和
+ * capabilities 的 ambient 抬升直接对冲，两个键一起配就等于在配置里
+ * 互相拆台，不如不给。 */
+static const struct {
+    const char *name;
+    unsigned    bit;
+    unsigned    lock;
+} SB_TAB[] = {
+    { "noroot",          SB_NOROOT,          SB_NOROOT_LOCKED },
+    { "no-setuid-fixup", SB_NO_SETUID_FIXUP, SB_NO_SETUID_FIXUP_LOCKED },
+    { "keep-caps",       SB_KEEP_CAPS,       SB_KEEP_CAPS_LOCKED },
+};
+
+int secbits_parse(const char *text, secbits_t *sb, int plus, char *err, size_t errlen)
+{
+    if (!plus) sb->bits = 0;
+    sb->set = 1;
+
+    const char *p = text;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',') p++;
+        const size_t n = (size_t)(p - start);
+
+        char tok[40];
+        if (n >= sizeof tok) {
+            snprintf(err, errlen, "securebits: 这一项太长：'%.20s…'", start);
+            return -EINVAL;
+        }
+        memcpy(tok, start, n);
+        tok[n] = '\0';
+
+        /* -locked 后缀是分开的一段，不能当成另一种 flag 去查表：
+         * 写 noroot-locked 的人要的是"noroot，并且不许再改"。 */
+        int want_lock = 0;
+        const size_t tl = strlen(tok);
+        if (tl > 7 && !strcmp(tok + tl - 7, "-locked")) {
+            tok[tl - 7] = '\0';
+            want_lock = 1;
+        }
+
+        int hit = 0;
+        for (size_t i = 0; i < sizeof SB_TAB / sizeof SB_TAB[0]; i++) {
+            if (!eq_ci(tok, SB_TAB[i].name)) continue;
+            sb->bits |= SB_TAB[i].bit;
+            if (want_lock) sb->bits |= SB_TAB[i].lock;
+            hit = 1;
+            break;
+        }
+        if (!hit) {
+            snprintf(err, errlen,
+                     "securebits: 不认识 '%s'（只有 keep-caps / no-setuid-fixup "
+                     "/ noroot，各可加 -locked）", tok);
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+int secbits_apply(const secbits_t *sb)
+{
+    if (!sb->set || sb->bits == 0) return 0;
+    /* 只能加不能减（要减得有 CAP_SETPCAP，而且"减"在配置里没有对应的写法），
+     * 所以这里直接把整组位交出去。内核会拒绝提升已经被锁住的位。 */
+    if (prctl(PR_SET_SECUREBITS, (unsigned long)sb->bits, 0, 0, 0) < 0)
+        return errno;
+    return 0;
+}

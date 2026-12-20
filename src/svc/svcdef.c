@@ -916,6 +916,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             /* IAB 记法，见 capabilities(7)。`+=` 是真的追加，`=` 是覆盖 ——
              * dinit 口径：从那边抄来的多行配置都按追加算的话，权限会多一圈。 */
             if (caps_parse(v, &s->caps, plus, err, errlen) < 0) return -EINVAL;
+        } else if (!strcmp(k, "securebits")) {
+            if (secbits_parse(v, &s->secbits, plus, err, errlen) < 0) return -EINVAL;
         } else if (!strcmp(k, "log-type")) {
             /* file | buffer | pipe | none。pipe 明确拒绝而不是悄悄当 journal：
              * 那是"把日志交给另一个服务消费"的一整套模型（consumer-of），

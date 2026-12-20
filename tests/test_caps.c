@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -75,8 +76,42 @@ static int have_cap_setpcap(void)
     return (read_mask("CapPrm") & (1ULL << 8)) != 0;
 }
 
-int main(void)
+/* exec 之后读自己的 CapEff 报成十六进制。父进程用一个管道接。
+ * 这条路径专供 securebits 的行为反证 —— 那个键没有读回接口，
+ * 只有"exec 之后还有没有能力"这一个可观察的事实。 */
+static uint64_t capeff_via_exec(int noroot)
 {
+    int p[2];
+    if (pipe(p) < 0) return 0;
+    const pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        (void)dup2(p[1], 1);
+        close(p[1]);
+        if (noroot) {
+            secbits_t sb = { .bits = 1u << 0 /* SECBIT_NOROOT */, .set = 1 };
+            if (secbits_apply(&sb) != 0) _exit(9);
+        }
+        execl("/proc/self/exe", "test_caps", "--report-caps", (char *)NULL);
+        _exit(8);                        /* execl 失败不该发生 */
+    }
+    close(p[1]);
+    char buf[64] = "";
+    const ssize_t n = read(p[0], buf, sizeof buf - 1);
+    close(p[0]);
+    int st = 0;
+    (void)waitpid(c, &st, 0);
+    if (n <= 0) return 0;
+    return (uint64_t)strtoull(buf, NULL, 16);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "--report-caps")) {
+        printf("%llx\n", (unsigned long long)read_mask("CapEff"));
+        return 0;
+    }
+
     /* ---- 解析：单个前缀 ---- */
     int rc = 0;
     caps_iab_t c = parse("^CAP_NET_BIND_SERVICE", 0, &rc);
@@ -148,6 +183,36 @@ int main(void)
         /* 没权限时必须明确失败，而不是"看起来成功了" ——
          * 静默不放权比报错更糟：配置里写着 capabilities，日志里什么都没有。 */
         OK(code == 2);
+    }
+
+    /* ---- securebits：解析 ---- */
+    {
+        secbits_t sb;
+        char e[256] = "";
+        memset(&sb, 0, sizeof sb);
+        OK(secbits_parse("noroot", &sb, 0, e, sizeof e) == 0);
+        OK(sb.set == 1 && sb.bits == (1u << 0));
+        OK(secbits_parse("keep-caps-locked", &sb, 0, e, sizeof e) == 0);
+        OK(sb.bits == ((1u << 4) | (1u << 5)));   /* 锁定是把 lock 位一起置 */
+        OK(secbits_parse("no-setuid-fixup noroot", &sb, 0, e, sizeof e) == 0);
+        OK(sb.bits == ((1u << 2) | (1u << 0)));
+        sb.bits = 1u << 2;                        /* += 语义：并进去，不覆盖 */
+        OK(secbits_parse("noroot", &sb, 1, e, sizeof e) == 0);
+        OK(sb.bits == ((1u << 2) | (1u << 0)));
+        OK(secbits_parse("no-cap-ambient-raise", &sb, 0, e, sizeof e) < 0);
+        OK(secbits_parse("noroot-bogus", &sb, 0, e, sizeof e) < 0);
+    }
+
+    /* ---- securebits：行为反证（只有 root 有信息量） ---- */
+    if (geteuid() == 0) {
+        const uint64_t plain = capeff_via_exec(0);
+        const uint64_t noroot = capeff_via_exec(1);
+        printf("      securebits: CapEff 无 noroot=%llx 有 noroot=%llx\n",
+               (unsigned long long)plain, (unsigned long long)noroot);
+        /* 对照组必须非零，否则这个判据什么也没测到 ——
+         * 一个"两个都是 0"的测试看起来永远通过，其实是被测环境没资格。 */
+        OK(plain != 0);
+        OK(noroot == 0);
     }
 
     printf("caps: %d checks, %d failed\n", checks, fails);

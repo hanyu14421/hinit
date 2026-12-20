@@ -780,7 +780,7 @@ jobs:
       # capabilities 的真路径：非 root 下只能验 EPERM 反证（permitted 本来就是 0），
       # 真值必须 root 才看得见 —— 从 /proc/self/status 读回 CapInh / CapAmb / CapBnd。
       # 这一步是"hinit 的行为"和"内核的记账"对上的唯一地方。
-      - name: capabilities 落地（root 下验 CapInh/CapAmb/CapBnd 真值）
+      - name: capabilities / securebits 落地（root 下验真值与行为）
         run: |
           set -e
           sudo env PATH="$PATH" ./build/test_caps

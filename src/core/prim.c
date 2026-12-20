@@ -152,6 +152,14 @@ static int child_limits(const spawn_opts_t *o)
         if (ce) return ce;
     }
 
+    /* securebits 紧跟 capabilities：它是配套的一组位，改的是"exec 时内核
+     * 怎么算 permitted"（noroot / no-setuid-fixup），本身不带任何权限。
+     * 只能在降权之前设 —— locked 位要 CAP_SETPCAP。 */
+    if (o->secbits.set) {
+        const int se = secbits_apply(&o->secbits);
+        if (se) return se;
+    }
+
     /* no-new-privs 必须早于 exec，也早于降权：它锁的是"从此不再获得新特权"，
      * 降权本身不需要特权，所以放在前面不会误伤，而且即使降权那步失败，
      * 这个锁也已经落下了。 */

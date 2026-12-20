@@ -347,6 +347,7 @@ typedef struct service {
      * 程序把权限提回去；这条补的是后者，两者合起来才是完整的降权。 */
     int         no_new_privs;
     caps_iab_t  caps;         /* capabilities：IAB 三向量，set=0 表示没配 */
+    secbits_t   secbits;      /* securebits：capabilities 的配套 */
 
     /* ioprio，编码见 prim.h 的 HINIT_IOPRIO_*；-1 = 没配。 */
     int         ioprio;

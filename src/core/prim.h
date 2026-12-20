@@ -78,6 +78,7 @@ typedef struct {
      * "服务里跑一个 setuid 程序把权限拿回来"，这条补的是后者。 */
     int         no_new_privs;
     caps_iab_t  caps;
+    secbits_t   secbits;
 
     /* 已编码的 ioprio 值，-1 = 不设。 */
     int         ioprio;

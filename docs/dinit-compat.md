@@ -272,7 +272,8 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | 键 | 为什么不做 |
 |---|---|
 | `pass-cs-fd` | 等于放弃自建 NDJSON 控制协议，改成继承 dinit 的 fd。控制协议是 hinit 自己的边界，不为了兼容让出去 |
-| `securebits` `no-setuid-fixup` `unmask-intr` `signal-process-only` `kill-all-on-start` `start-interruptible` `skippable` | 都是对特定极端场景的细调（信号屏蔽、setuid 修正、重启可打断）。hinit 的 restart 走的是"失败就按 restart 策略办"，没有"可跳过"这个概念，加进来是先加概念再加键 |
+| `no-setuid-fixup` 作为独立键 | dinit 里它**不是**独立键，是 `securebits` 的一个 flag。按 flag 实现（见"已经对上的"），不另开键 |
+| `signal-process-only` `kill-all-on-start` `start-interruptible` `skippable` | 都是对特定极端场景的细调（信号屏蔽、setuid 修正、重启可打断）。hinit 的 restart 走的是"失败就按 restart 策略办"，没有"可跳过"这个概念，加进来是先加概念再加键 |
 | `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
 | `consumer-of` `log-buffer-size` | 那是 dinit 的"日志服务消费别的服务的管道"模型。hinit 的 `log-type = pipe` 因此**明确报错**（`还没实现`），而不是静默降级成 buffer |
 | `always-chain` | hinit 把 `chain-to` 提到系统级并在 `boot_late()` 前无条件执行，行为已经等价，没有单独的服务级开关可说 |
@@ -294,6 +295,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
 | `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
 | `capabilities` `capabilities +=` | 已实现，dinit 的 IAB 三向量原样搬家：`^cap` 同时进 I 和 A（"给非特权进程一个能力"的写法）、`%cap` 只进 A、`!cap` 进 B（从 bounding 砍掉）、裸 `cap` 只进 I。名字带不带 `CAP_` 都认，大小写不敏感；`all` 展开成内核当前的全部位。不链接 libcap —— capset / PR_CAPBSET_DROP / PR_CAP_AMBIENT 三步直接调，顺序在 `capiab.c` 里写明（先砍 bounding、再设 I、最后抬 A；反过来做会拿到一串 EPERM，而每一项本来都能成）。它和 `no-new-privs` 一起配是对的：ambient 在 exec 后仍在，no-new-privs 只是不许 exec 再拿新的，两者不打架 |
+| `securebits` `securebits +=` | 已实现，dinit 的三族原样搬：`keep-caps` / `no-setuid-fixup` / `noroot`，各可加 `-locked` 后缀。`NO_CAP_AMBIENT_RAISE` 不开放 —— 那个位和 `capabilities` 的 ambient 抬升直接对冲，两个键一起配等于在配置里互相拆台。验证方式见 C5 |
 | `inittab-id` `inittab-line` | **明确报错**。这两个键唯一用途是把 getty 注册进 utmp；glibc 的 utmp 在 musl 下没有，静态构建还要拖 NSS。认了不写等于宣称做了没做的事，同 `log-type = pipe` |
 
 ### C4. `capabilities` 与 `no-new-privs` 同时配时的顺序
@@ -306,6 +308,21 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C5. `securebits` 怎么验
+
+这个键没有读回接口（内核不导出 SECBIT_*），所以不能说"我设成了什么"。
+能说的是行为：设了 `noroot` 之后，root exec 一个新程序不再因为 uid 0 拿到
+能力 —— 新进程的 `CapEff` 是 0。
+
+测试就是这么判的：fork → 设 noroot → exec 自己（`/proc/self/exe`）→ 由
+exec 之后的那个进程读 `/proc/self/status` 报回来。同时跑一个不设 noroot 的
+对照组，**对照组必须非零** —— 否则"两个都是 0"看起来永远通过，其实是被测
+环境根本没资格（非 root 的 CapEff 本来就是 0）。
+
+非 root 环境跑不出信息量，所以这一段只在 euid 0 时执行。本地没有 root 时用
+`unshare -Ur` 造一个 user namespace 就能跑（ns 内的 euid 是 0、CapEff 全开，
+`PR_CAPBSET_DROP` 也允许），CI 里用 sudo。
 
 ## 时间口径已定
 

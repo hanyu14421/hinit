@@ -40,4 +40,22 @@ int caps_apply(const caps_iab_t *iab);
 /* 名字 → 位号，认不出来返回 -1。测试和报错信息都要用。 */
 int caps_bit(const char *name);
 
+/* securebits：capabilities 的配套（dinit 的 `securebits` 键）。
+ *
+ * 内核不给读回接口，所以这个键没法像 IAB 那样从 /proc 验真值 —— 只能说
+ * "设成了什么"。它的效果要通过行为看：noroot 之后 root exec 一个新程序，
+ * 新程序不再因为 uid 0 拿到能力（CapEff 是 0）。 */
+typedef struct {
+    unsigned bits;   /* SECBIT_* 的位或 */
+    int      set;
+} secbits_t;
+
+/* 空白分隔的 flag 名：keep-caps / no-setuid-fixup / noroot，
+ * 每个都可加 -locked 后缀。plus 非 0 时并进已有位（`+=` 语义）。 */
+int secbits_parse(const char *text, secbits_t *sb, int plus, char *err, size_t errlen);
+
+/* prctl(PR_SET_SECUREBITS)。非 root 只能设未锁定的那几位 —— 锁定位要
+ * CAP_SETPCAP，所以不提前拦，交给内核报 EPERM。 */
+int secbits_apply(const secbits_t *sb);
+
 #endif
