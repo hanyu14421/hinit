@@ -417,21 +417,35 @@ jobs:
 
       # qemu 那个 job 验的是"在 initramfs 里当 PID 1"；这一条验的是
       # "在有 /proc 预挂、有外来信号、有 docker 自己的 venv 的真实容器里当 PID 1"。
-      # 两者不是一回事：容器里 PID 1 要处理的是 SIGTERM 优雅停机、
-      # 以及把别人留下的孤儿收掉 —— 这正是 hinit 存在的理由。
       #
-      # 不用 Droidspaces 之类的外部运行时：它们要 root、要特定内核配置、
-      # 要 loop 挂 ext4，在 GitHub runner 上是三种失败模式叠加，而且
-      # docker 本身就能让进程当 PID 1（容器首进程就是）。
+      # 用 --privileged 而不是普通容器，是因为要验的正是特权级才有的那两件事：
+      #   1. cgroup2 当服务的笼子（cgroup_probe 是真建目录、真开 cgroup.procs，
+      #      不是看目录在不在 —— ro 挂载和空壳都会被它拒掉）
+      #   2. 收到 SIGTERM 之后的优雅停机
+      # 之前这里写了 HINIT_NO_CGROUP=1，等于把第 1 条主动关掉再宣称"测过 PID 1"。
+      # 降级本身是允许的（用户会话里没有 cgroup），但降级必须是可观测的，
+      # 不能靠测试自己把开关按下去装成通过了。
       - name: Run hinit as PID 1
         run: |
           set -eu
-          docker run -d --name hinit-pid1 \
+          docker run -d --name hinit-pid1 --privileged \
             -v "$PWD:/src:ro" -w /src \
-            -e HINIT_NO_CGROUP=1 \
             ubuntu:24.04 sh -c '
+              # docker 默认把 /sys/fs/cgroup 挂成只读，hinit 要往里建笼子。
+              # 两条路：能 remount 就 remount，不行就重挂一份 cgroup2。
+              mount -o remount,rw /sys/fs/cgroup 2>/dev/null \
+                && echo "cgroup2: remounted rw" \
+                || { umount -l /sys/fs/cgroup 2>/dev/null || true
+                     mount -t cgroup2 none /sys/fs/cgroup \
+                       && echo "cgroup2: fresh mount"; }
               mkdir -p /etc/hinit.d /run/hinit
               printf "type = process\ncommand = /bin/sleep 300\n" > /etc/hinit.d/a.conf
+              printf "type = process\ncommand = /bin/sleep 300\n" > /etc/hinit.d/b.conf
+              # 主进程是 sleep 301，孙进程自己 setsid 逃出进程组：
+              #   kill(-pgid) 打不到它，只有 cgroup.kill 能。
+              # 这就是"脱离进程组的后代"那个问题的实测。
+              printf "type = process\ncommand = /bin/sh -c \"setsid /bin/sleep 299 & exec /bin/sleep 301\"\n" \
+                > /etc/hinit.d/c.conf
               exec /src/build/hinit
             '
 
@@ -452,6 +466,75 @@ jobs:
           n=$(docker exec hinit-pid1 sh -c 'ls /proc | grep -cE "^[0-9]+$"')
           echo "进程数: $n"
           test "$n" -ge 2
+
+      - name: cgroup2 is actually the cage
+        run: |
+          set -eu
+          # 服务必须真的躺在 hinit 建的 cgroup 里。日志说"启用"不算数 ——
+          # cgroup_probe 会缓存结果，挂载失败也只 warn 一句，光看日志分不清
+          # "用上了" 和 "warning 被滑过去"。
+          docker exec hinit-pid1 sh -euc '
+            for f in $(find /sys/fs/cgroup -maxdepth 3 -path "*hinit*" -name cgroup.procs 2>/dev/null); do
+              echo "笼子: $f"
+              cat "$f"
+            done
+            spid=$(pgrep -x sleep | head -1)
+            test -n "$spid" || { echo "服务根本没在跑"; exit 1; }
+            for f in $(find /sys/fs/cgroup -maxdepth 3 -path "*hinit*" -name cgroup.procs 2>/dev/null); do
+              if grep -qx "$spid" "$f"; then
+                echo "sleep $spid 在 $f 里"
+                exit 0
+              fi
+            done
+            echo "::error::sleep $spid 不在任何 hinit cgroup 里 —— cgroup 是降级状态"
+            find /sys/fs/cgroup -maxdepth 2 -name "*hinit*" 2>/dev/null || true
+            docker --version || true
+            exit 1
+          '
+
+      - name: Escapee gets killed too
+        run: |
+          set -eu
+          # 停服务 c。主进程是 sleep 301，孙进程 setsid 到了别的进程组 ——
+          # 进程组打不到它，cgroup 才能。这条是"脱离进程组的后代如何清理"
+          # 的直接答案，qemu 那个 job 测不出来（initramfs 里没有 cgroup 笼子）。
+          # 必须锚定整条命令行：/bin/sh -c "setsid /bin/sleep 299 & ..." 这个
+          # shell 自己的 cmdline 里也含 "sleep 299"，裸 pgrep -f 会抓错进程。
+          pid=$(docker exec hinit-pid1 sh -c 'pgrep -f "^/bin/sleep 299$" | head -1' || true)
+          echo "逃逸者 pid: $pid"
+          test -n "$pid" || { echo "::error::setsid 的孙进程没起来，配置没生效"; exit 1; }
+
+          docker exec hinit-pid1 ps -o pid,ppid,pgid,args -p "$pid" || true
+
+          docker exec hinit-pid1 /src/build/hinitctl stop c
+          sleep 2
+
+          # /proc/<pid> 在僵尸身上也还在，所以不能只测目录存不存在 ——
+          # 那会把"杀了但没回收"当成通过。三种结局必须分开：
+          #   目录没了        = 杀了也收了（对）
+          #   状态是 Z        = 杀了但 PID 1 没 waitpid，僵尸占着 PID 表（错）
+          #   状态不是 Z      = 根本没杀（错）
+          st=$(docker exec hinit-pid1 sh -c "ps -o stat= -p $pid 2>/dev/null" | tr -d ' ' || true)
+          case "$st" in
+            "")
+              echo "逃逸者已被清掉（进程表和 /proc 都没了）"
+              # 顺带确认是 cgroup 杀的，不是碰巧被进程组带走 ——
+              # 这两条日志在 pilot.c 里是分开打的，正好能分辨。
+              docker exec hinit-pid1 /src/build/hinitctl log c 2>/dev/null | tail -10 || true
+              if docker exec hinit-pid1 /src/build/hinitctl log c 2>/dev/null \
+                   | grep -q "leftover children in pgroup"; then
+                echo "::error::是靠进程组清的 —— 那说明 cgroup 没生效，这条测试没验到它想验的东西"
+                exit 1
+              fi ;;
+            Z*)
+              echo "::error::逃逸者成了僵尸（stat=$st）：杀了但没收尸，PID 1 的 waitpid 没走到"
+              exit 1 ;;
+            *)
+              echo "::error::停了 c，setsid 逃出去的 sleep 299 还活着（pid $pid, stat=$st）"
+              docker exec hinit-pid1 ps -o pid,ppid,pgid,args -p "$pid" || true
+              docker exec hinit-pid1 find /sys/fs/cgroup -maxdepth 3 -name cgroup.procs 2>/dev/null || true
+              exit 1 ;;
+          esac
 
       - name: Graceful stop, and no orphan left behind
         run: |
