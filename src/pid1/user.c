@@ -105,8 +105,9 @@ static int run_without_pid1(int as_container)
     const int proc_ok = proc_is_trustworthy();
     fprintf(stderr, "[hinit] run-as 后端: %s\n", svc_id_backend());
     if (!proc_ok)
-        fprintf(stderr, "[hinit] /proc 不可信（/proc/self 或 Pid 对不上自己）："
-                        "namespace 与 cgroup 路径一律不采用，全程禁用 cgroup\n");
+        fprintf(stderr, "[hinit] /proc 不可信（%s）："
+                        "namespace 与 cgroup 路径一律不采用，全程禁用 cgroup\n",
+                proc_untrusted_reason());
 
     if (proc_ok && !getenv("HINIT_NO_CGROUP")
         && cgroup_base_from_self(cgbase, sizeof cgbase) == 0) {

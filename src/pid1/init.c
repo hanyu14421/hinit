@@ -65,8 +65,18 @@ static int in_child_pidns(void)
  * 不成立时，所有依赖 /proc 的判断都作废：namespace inode、
  * /proc/self/cgroup 的路径，一个都不能用。
  */
+static const char *g_proc_why = "";
+
+/* 上一次 proc_is_trustworthy() 为什么判不可信。判可信时是空串。
+ * 日志里带出来，否则"对不上自己"会盖住真实原因（大多数时候是 TracerPid）。 */
+const char *proc_untrusted_reason(void)
+{
+    return g_proc_why;
+}
+
 int proc_is_trustworthy(void)
 {
+    g_proc_why = "";
     /* 四道，从"我的 syscall 还能不能信"往下退。
      *
      * 0) TracerPid 必须为 0。
@@ -106,26 +116,50 @@ int proc_is_trustworthy(void)
         break;
     }
     fclose(sf);
-    if (tracer != 0) return 0;   /* 负数是"读不到"，同样不放行 */
+    if (tracer != 0) {
+        g_proc_why = "TracerPid 非 0：syscall 返回值可被 tracer 改写，/proc 内容一律不算数";
+        return 0;   /* 负数是"读不到"，同样不放行 */
+    }
 
     struct statfs sfst;
-    if (statfs("/proc", &sfst) < 0) return 0;
-    if ((unsigned long)sfst.f_type != 0x9fa0UL) return 0;
+    if (statfs("/proc", &sfst) < 0) {
+        g_proc_why = "statfs(/proc) 失败";
+        return 0;
+    }
+    if ((unsigned long)sfst.f_type != 0x9fa0UL) {
+        g_proc_why = "/proc 不是 procfs（f_type 不是 PROC_SUPER_MAGIC），多半是普通目录或 FUSE";
+        return 0;
+    }
 
     struct stat st;
-    if (stat("/proc/self/ns/pid", &st) < 0) return 0;
-    if ((unsigned long)st.st_ino < 0xE0000000UL) return 0;
+    if (stat("/proc/self/ns/pid", &st) < 0) {
+        g_proc_why = "/proc/self/ns/pid 不存在";
+        return 0;
+    }
+    if ((unsigned long)st.st_ino < 0xE0000000UL) {
+        g_proc_why = "/proc/self/ns/pid 的 inode 不在 procfs 区间，是普通文件冒充的";
+        return 0;
+    }
 
     char want[32], got[64];
     snprintf(want, sizeof want, "%d", (int)getpid());
 
     const ssize_t n = readlink("/proc/self", got, sizeof got - 1);
-    if (n <= 0) return 0;
+    if (n <= 0) {
+        g_proc_why = "readlink(/proc/self) 失败";
+        return 0;
+    }
     got[n] = '\0';
-    if (strcmp(got, want) != 0) return 0;
+    if (strcmp(got, want) != 0) {
+        g_proc_why = "/proc/self 不指向自己的 pid";
+        return 0;
+    }
 
     FILE *f = fopen("/proc/self/status", "re");
-    if (!f) return 0;
+    if (!f) {
+        g_proc_why = "/proc/self/status 打不开";
+        return 0;
+    }
     int ok = 0;
     while (fgets(line, sizeof line, f)) {
         if (strncmp(line, "Pid:", 4) != 0) continue;
@@ -135,6 +169,7 @@ int proc_is_trustworthy(void)
         break;
     }
     fclose(f);
+    if (!ok) g_proc_why = "/proc/self/status 的 Pid 不是自己";
     return ok;
 }
 
