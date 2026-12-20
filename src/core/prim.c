@@ -196,18 +196,16 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
             }
         }
 
-        /* 身份与限额要在投名状之前：写 cgroup.procs 得是 root，
-         * 降权之后再写就晚了。chdir 放它们后面，用目标身份切目录。
-         * 任何一项设不上都必须让启动失败 —— 半个降权比不降更危险，
-         * 因为配置文件已经声明了 run-as，运维会以为它生效了。 */
-        int le = child_limits(o);
-        if (le) {
-            (void)!write(hwr, &le, sizeof le);
-            _exit(127);
-        }
-
-        /* 投名状：在 exec 之前归属，窗口为零。写失败不阻止启动 ——
-         * 没有笼子的服务仍然能跑，只是杀不干净它的后代。 */
+        /* 投名状必须排在降权之前。cgroup.procs 属于 root，run-as 之后
+         * 再写就是 EACCES —— 而这里写失败只是静默跳过，于是笼子看着
+         * 建好了（cg_ok = 1），里面一个人都没有：
+         *   - settle_group 数出来 0 个成员，认为"这个服务没有后代"，不杀；
+         *   - pilot_kill_hard 走 cgroup.kill 杀空目录，什么都没杀到。
+         * 结果是 run-as + cgroup 的组合既停不干净、也没有任何报错，
+         * 比没有笼子更糟：它宣称了一件没发生的事。
+         *
+         * 写失败仍然不阻止启动 —— 没有笼子的服务还能跑，只是杀不干净
+         * 它的后代。但顺序错了会让笼子永远空着，那不是降级，是假的。 */
         if (join_file) {
             int jf = open(join_file, O_WRONLY | O_CLOEXEC);
             if (jf >= 0) {
@@ -216,6 +214,14 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
                 if (n > 0) (void)!write(jf, b, (size_t)n);
                 close(jf);
             }
+        }
+
+        /* 身份与限额。任何一项设不上都必须让启动失败 —— 半个降权比不降
+         * 更危险，因为配置文件已经声明了 run-as，运维会以为它生效了。 */
+        int le = child_limits(o);
+        if (le) {
+            (void)!write(hwr, &le, sizeof le);
+            _exit(127);
         }
 
         /* 切目录放在 exec 之前、投名状之前：失败要能通过握手管道报出去，

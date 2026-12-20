@@ -37,19 +37,34 @@ static int dep_dfs(config_t *cfg, int i, unsigned char *color,
     color[i] = 2;
     return 0;
 }
+/* 依赖名带不带 .conf 都认。文件叫 app.conf，单位名是 app；
+ * dinit 的单位名就是文件名。两种写法都该指向同一个东西 ——
+ * 写错了不报错、依赖安安静静地不存在，是最难查的那种配置事故
+ * （服务照样起来，只是起在了它依赖的东西之前）。 */
+static bool name_eq(const char *a, const char *b)
+{
+    static const char suf[] = ".conf";
+    const size_t sl = sizeof suf - 1;
+    size_t la = strlen(a), lb = strlen(b);
+
+    if (la > sl && strcmp(a + la - sl, suf) == 0) la -= sl;
+    if (lb > sl && strcmp(b + lb - sl, suf) == 0) lb -= sl;
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
 static int link_before(config_t *cfg, char *err, size_t errlen)
 {
     for (int i = 0; i < cfg->n; i++) {
         service_t *s = &cfg->svcs[i];
         for (int b = 0; b < s->nbef; b++) {
             const char *tname = s->bef_names[b];
-            if (strcmp(s->name, tname) == 0) {
+            if (name_eq(s->name, tname)) {
                 snprintf(err, errlen, "%s: before 自己", s->name);
                 return -EINVAL;
             }
             int j = -1;
             for (int k = 0; k < cfg->n; k++)
-                if (cfg->svcs[k].name && strcmp(cfg->svcs[k].name, tname) == 0) {
+                if (cfg->svcs[k].name && name_eq(cfg->svcs[k].name, tname)) {
                     j = k;
                     break;
                 }
@@ -61,7 +76,7 @@ static int link_before(config_t *cfg, char *err, size_t errlen)
             service_t *t = &cfg->svcs[j];
             int dup = 0;
             for (int k = 0; k < t->ndeps; k++)
-                if (strcmp(t->dep_names[k], s->name) == 0) { dup = 1; break; }
+                if (name_eq(t->dep_names[k], s->name)) { dup = 1; break; }
             if (dup) continue;          /* 已经依赖我了，重复的排序边没有意义 */
 
             if (t->ndeps >= CFG_MAX_DEPS) {
@@ -139,7 +154,7 @@ int cfg_resolve(config_t *cfg, char *err, size_t errlen)
     for (int i = 0; i < cfg->n; i++) {
         service_t *s = &cfg->svcs[i];
         for (int k = 0; k < s->ndeps; k++) {
-            if (strcmp(s->name, s->dep_names[k]) == 0) {
+            if (name_eq(s->name, s->dep_names[k])) {
                 snprintf(err, errlen, "%s: 依赖自己", s->name);
                 return -EINVAL;
             }
@@ -147,7 +162,7 @@ int cfg_resolve(config_t *cfg, char *err, size_t errlen)
             for (int j = 0; j < cfg->n; j++) {
                 if (j == i) continue;
                 if (cfg->svcs[j].name &&
-                    strcmp(cfg->svcs[j].name, s->dep_names[k]) == 0) {
+                    name_eq(cfg->svcs[j].name, s->dep_names[k])) {
                     found = j;
                     break;
                 }

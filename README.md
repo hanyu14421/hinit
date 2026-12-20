@@ -113,12 +113,22 @@ restart-delay = 500
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `restart` | `never` | `never` `on-fail` `always` |
-| `restart-delay` | `0` | 毫秒 |
+| `restart-delay` | `0` | 时长，见下 |
 | `restart-max` | `0` | 连续重启上限，0 = 不限 |
-| `stop-timeout` | `3000` | 毫秒，超时后 SIGKILL |
-| `start-timeout` | `60000` | 毫秒，仅 `oneshot`，0 = 不限 |
+| `stop-timeout` | `3000` | 时长，超时后 SIGKILL |
+| `start-timeout` | `60000` | 时长，仅 `oneshot`，0 = 不限 |
 | `term-signal` | `SIGTERM` | 停止信号，支持 `SIGTERM` `SIGINT` `SIGQUIT` `SIGHUP` `SIGUSR1` `SIGUSR2` `SIGKILL` |
 | `smooth-recovery` | `no` | `yes`：进程意外退出就地重拉，状态不变、依赖者不动 |
+
+**时长写法**：三个时间键都接受 `500`（毫秒）、`500ms`、`2s`、`1m`。
+
+裸数字是毫秒，这是 hinit 内部唯一的单位。**但 dinit 不是**：`stop-timeout` 在
+dinit 里是**秒**，`restart-delay` 是**毫秒**，同一个项目里两个键单位不同。
+照 dinit 文档写 `stop-timeout = 10` 迁过来，得到的是 10 毫秒 —— 服务还没来得及
+优雅退出就被 SIGKILL 了，而且日志上只会显示"停得很干净"。
+
+所以迁 dinit 配置时时间一律写单位（`10s`）。不改成"裸数字按秒"是因为那会让
+所有已有配置静默变成一千倍超时，比现在的歧义更危险。
 
 `smooth-recovery` 和 `restart` 不是一回事，是两种不同的承诺：
 
@@ -161,7 +171,12 @@ depends-on.d = /etc/hinit.d/boot.d
 waits-for.d  = app.d
 ```
 
-装包时丢一个空文件进去、卸包时删掉，主配置不用改。目录里指向不存在的服务只警告，不阻止启动；手写的依赖名字写错直接拒绝启动。
+装包时丢一个空文件进去、卸包时删掉，主配置不用改。
+
+依赖名带不带 `.conf` 都指向同一个服务：文件叫 `db.conf`，单位名是 `db`，
+写 `after = db` 和 `after = db.conf` 等价。dinit 的单位名就是文件名，
+两种习惯都得认 —— 认错一个的后果是静默的：依赖不生效、也不报错，
+服务照常起来，只是起在了它依赖的东西之前。目录里指向不存在的服务只警告，不阻止启动；手写的依赖名字写错直接拒绝启动。
 
 `depends-soft` 和 `after` 的差别只在语义，不在运行时：`after` 只说"排在它后面"，
 不建立依赖关系；`after` 的顺序由**加载期的拓扑排序**保证（`cfg_resolve` 里跑 DFS，
@@ -351,6 +366,12 @@ hinitctl halt
 **deadline 是绝对的，不是空闲的。** 它从 `accept` 起算，不因为又收到几个字节而续期。
 空闲超时下，一个每 1.9 秒发一个字节的客户端可以一直占着槽，8 个这样的连接就能把
 控制面锁死；而控制请求是一问一答的一行，本来就不存在"合法的长请求"。
+
+**cgroup 归属必须排在降权之前。** 子进程写自己的 `cgroup.procs` 需要 root，
+`run-as` 之后写就是 `EACCES`。而这里写失败是静默跳过的 —— 于是笼子看着建好了
+（`cg_ok = 1`），里面一个人都没有：`settle_group` 数出 0 个成员、认为"没有后代"
+不杀，`pilot_kill_hard` 走 `cgroup.kill` 杀一个空目录。`run-as` + cgroup 的组合
+既停不干净、也不报错，比没有笼子更糟：它宣称了一件没发生的事。
 
 **SIGPIPE 必须先忽略，而且要在任何 write 之前。** 控制面是"客户端发一行、我们回
 一行"，客户端完全可以在发出请求之后立刻关掉连接 —— 超时了、被打断了、

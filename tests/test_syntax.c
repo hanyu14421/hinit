@@ -88,11 +88,79 @@ static void t_env_quoted(void)
 }
 
 
+
+/* 时间长度：裸数字是毫秒，认 ms / s / m 后缀。
+ *
+ * 这条存在的理由不是"支持后缀"本身，而是 dinit 的 stop-timeout 是秒、
+ * restart-delay 是毫秒 —— 同一个项目的两个时间键单位不同。照 dinit 写
+ * `stop-timeout = 10` 迁过来得到 10 毫秒，服务还没来得及优雅退出就被
+ * SIGKILL。裸数字保持毫秒（hinit 内部唯一单位），歧义靠"必须写单位"消。 */
+static void t_duration(void)
+{
+    static config_t cfg;
+    char err[256] = "";
+    const char *body =
+        "type = process\n"
+        "command = /bin/true\n"
+        "restart-delay = 2s\n"
+        "stop-timeout = 1500ms\n"
+        "start-timeout = 1m\n";
+    OK(cfg_parse(&cfg, 0, "dur", body, err, sizeof err) == 0);
+    if (err[0]) printf("      err=%s\n", err);
+    OK(cfg.svcs[0].restart_delay_ms == 2000);
+    OK(cfg.svcs[0].stop_timeout_ms == 1500);
+    OK(cfg.svcs[0].start_timeout_ms == 60000);
+
+    /* 未知单位必须报错，不能猜成毫秒 */
+    OK(cfg_parse(&cfg, 0, "d2", "type = process\ncommand = /bin/t\nrestart-delay = 5h\n",
+                 err, sizeof err) == -EINVAL);
+    OK(cfg_parse(&cfg, 0, "d3", "type = process\ncommand = /bin/t\nrestart-delay = 5x\n",
+                 err, sizeof err) == -EINVAL);
+}
+
+/* 依赖名带不带 .conf 都指同一个服务。
+ *
+ * 文件叫 db.conf、单位名是 db，而 dinit 的单位名就是文件名 ——
+ * 两种写法都该解析到。不这样做的后果是静默的：after = db.conf 匹配不上
+ * db，那条依赖就这么没了，服务照常起来，只是起在了它依赖的东西之前。 */
+static void t_name_suffix(void)
+{
+    static config_t cfg;
+    char err[256] = "";
+    memset(&cfg, 0, sizeof cfg);
+
+    OK(cfg_parse(&cfg, 0, "web",
+                 "type = process\ncommand = /bin/web\nafter = db.conf\n",
+                 err, sizeof err) == 0);
+    OK(cfg_parse(&cfg, 1, "db",
+                 "type = process\ncommand = /bin/db\n", err, sizeof err) == 0);
+    cfg.n = 2;
+
+    OK(cfg_resolve(&cfg, err, sizeof err) == 0);
+    if (err[0]) printf("      err=%s\n", err);
+    OK(strcmp(cfg.svcs[0].name, "db") == 0);   /* 拓扑序：db 在 web 前 */
+    OK(strcmp(cfg.svcs[1].name, "web") == 0);
+    OK(cfg.svcs[1].dep_idx[0] == 0);
+
+    /* before 的反向边遵守同一条规则 */
+    static config_t c2;
+    memset(&c2, 0, sizeof c2);
+    OK(cfg_parse(&c2, 0, "a", "type = process\ncommand = /bin/a\nbefore = b.conf\n",
+                 err, sizeof err) == 0);
+    OK(cfg_parse(&c2, 1, "b", "type = process\ncommand = /bin/b\n", err, sizeof err) == 0);
+    c2.n = 2;
+    OK(cfg_resolve(&c2, err, sizeof err) == 0);
+    OK(strcmp(c2.svcs[0].name, "a") == 0);
+    OK(c2.svcs[1].dep_idx[0] == 0);
+}
+
 int main(void)
 {
     t_comment();
     t_inline_quote();
     t_env_quoted();
+    t_duration();
+    t_name_suffix();
 
     printf("syntax: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

@@ -13,6 +13,10 @@ void  lex_rtrim(char *s);             /* 去尾部空白，原地改 */
 /* 十进制无符号；空串、非数字、溢出都返回 -1。 */
 int   lex_u64(const char *s, unsigned long long *out);
 
+/* 时间长度 → 毫秒。裸数字是毫秒，认 ms / s / m 后缀。
+ * dinit 的 stop-timeout 是秒，迁移时写 10s，别写 10。 */
+int   lex_ms(const char *s, unsigned long long *out);
+
 /* 空格分词 + 引号分组。argv 以 NULL 结尾。
  * what 只用来拼错误信息（"command 为空" / "env 为空"）。 */
 int   lex_split(const char *v, char storage[][CFG_MAX_ARG_LEN], char **argv,

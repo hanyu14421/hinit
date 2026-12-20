@@ -1,6 +1,7 @@
 #include "svc/svclex.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,35 @@ void lex_rtrim(char *s)
 }
 
 /* 十进制非负整数，全串必须被消费完。拒绝 "-1" 和 "12abc"。 */
+/* 时间长度：裸数字是毫秒，带单位才换算（ms / s / m）。
+ *
+ * 为什么要认单位：dinit 的 stop-timeout 是**秒**，restart-delay 是**毫秒** ——
+ * 同一个项目的两个时间键单位不同。照 dinit 文档写 `stop-timeout = 10`
+ * 迁过来，得到的是 10 毫秒，服务还没收到 SIGTERM 结束就被 SIGKILL 了。
+ * 那种事故不会报错，只会表现为"这些服务都停得很干净，但数据总丢一点"。
+ *
+ * 裸数字保持毫秒：它是 hinit 内部唯一的单位，改成语义会让所有已有配置
+ * 静默变成一千倍超时，那比现在更危险。歧义用"必须写单位"来消，不改默认。 */
+int lex_ms(const char *s, unsigned long long *out)
+{
+    if (*s == '\0' || *s == '-') return -1;
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s) return -1;
+
+    unsigned long long mul;
+    if (*end == '\0')              mul = 1;
+    else if (!strcmp(end, "ms"))    mul = 1;
+    else if (!strcmp(end, "s"))     mul = 1000;
+    else if (!strcmp(end, "m"))     mul = 60000;
+    else return -1;
+
+    if (v > ULLONG_MAX / mul) return -1;
+    *out = v * mul;
+    return 0;
+}
+
 int lex_u64(const char *s, unsigned long long *out)
 {
     if (*s == '\0' || *s == '-')

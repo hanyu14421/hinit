@@ -129,7 +129,7 @@ static void t_errors(void)
     expect_err("引号未闭合", "type = process\ncommand = /bin/sh -c \"oops\n", "引号未闭合");
     expect_err("缺等号",     "type process\n",                            "缺 '='");
     expect_err("负数",       "type = process\ncommand = /bin/t\nrestart-max = -1\n", "超范围");
-    expect_err("非数字",     "type = process\ncommand = /bin/t\nrestart-delay = 5s\n", "不是非负整数");
+    expect_err("非数字",     "type = process\ncommand = /bin/t\nrestart-delay = 5x\n", "不是非负整数");
     expect_err("空 command", "type = process\ncommand =   \n",            "command 为空");
 }
 

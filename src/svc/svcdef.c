@@ -954,7 +954,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "restart-delay")) {
             unsigned long long n;
-            if (lex_u64(v, &n) < 0) {
+            if (lex_ms(v, &n) < 0) {
                 perr(err, errlen, fname, lineno, "restart-delay 不是非负整数 '%s'", v);
                 return -EINVAL;
             }
@@ -970,7 +970,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "stop-timeout")) {
             unsigned long long n;
-            if (lex_u64(v, &n) < 0 || n > 3600000ULL) {
+            if (lex_ms(v, &n) < 0 || n > 3600000ULL) {
                 perr(err, errlen, fname, lineno, "stop-timeout 超范围 '%s'（0–3600000 毫秒）",
                          v);
                 return -EINVAL;
@@ -979,7 +979,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "start-timeout")) {
             unsigned long long n;
-            if (lex_u64(v, &n) < 0 || n > 3600000ULL) {
+            if (lex_ms(v, &n) < 0 || n > 3600000ULL) {
                 perr(err, errlen, fname, lineno, "start-timeout 超范围 '%s'（0–3600000 毫秒）",
                          v);
                 return -EINVAL;
