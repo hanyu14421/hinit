@@ -130,6 +130,8 @@ WUR int prim_spawn_at(char *const argv[], char *const envp[], const char *join_f
 WUR int prim_reap(pid_t *out_pid, int *out_status);
 
 /* 读整个文件，返回字节数或 -errno。 */
+/* 活着 = 能干活且没变成僵尸。没有 /proc 时退回 kill(p,0)。 */
+WUR int prim_pid_alive(pid_t p);
 WUR int prim_read_file(const char *path, char *buf, size_t cap) NONNULL(1, 2);
 
 /* 写字符串到文件（O_WRONLY，不追加）。返回 0 或 -errno（原值透传）。 */

@@ -286,7 +286,8 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `type` | dinit 五个：`process` `bgprocess` `scripted` `internal` `triggered`；hinit 全有，另有 `oneshot`（扩展） |
 | `socket-listen` + `socket-permissions/uid/gid` | 一致，且都用 systemd 的 `LISTEN_FDS`/`LISTEN_PID` 协议 |
 | 依赖键名 + 分隔符 | `depends-on` `depends-ms` `waits-for` `after` `before` `chain-to` `prepared-by` 全对，等号和冒号都认，`.d` 目录形式也对 |
-| `command` / `stop-command` / `working-dir` / `env-file` / `smooth-recovery` / `pid-file` | 一致 |
+| `command` / `working-dir` / `env-file` / `smooth-recovery` / `pid-file` | 一致 |
+| `stop-command` | 一致（process / bgprocess / scripted 三种；前两种是「代替发信号」，见 C6） |
 | `restart` / `term-signal` / `oom-score-adj` / `restart-limit-count` / `nice` | 取值与格式已按 dinit 补齐（见 A1、B 级） |
 | `run-in-cgroup` | 已实现，但**语义是降级**：进了共享笼子之后它就不再是隔离边界（笼子里可能坐着别人），所以停止时不整笼杀、不删目录、不改限额，`iso` 如实报 `cgroup-shared`。日志在进入时打一行 `joining shared cgroup ... (not an isolation boundary)` |
 | `ready-notification` | 已实现，`pipefd:N` / `pipevar:NAME` 都支持。`process` 型在收到字节前停在 STARTING，`start-timeout` 从这一刻算；不配 `start-timeout` 就是一直等（dinit 口径，不偷偷给默认值） |
@@ -310,6 +311,40 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C6. `stop-command` 在 process/bgprocess 上「代替」发信号
+
+dinit 原话是 `instead of signalling the service process` —— 不是「发完信号再跑一下脚本」。
+所以一旦配了这个键，一个 `term-signal` 都不发。
+
+落地上的三个决定：
+
+1. **`s->pid` 让位给停止脚本。** 收尸靠 `svc_find(svcs, n, pid)` 按 `s->pid` 匹配，
+   脚本必须占这个位置才能收到 SIGCHLD。原服务的 pid/pgid 存进
+   `stop_saved_pid` / `stop_saved_pgid`，宽限期到了靠它们清场。
+2. **只跑一次**（`stop_ran`）。跑完原进程还活着也不能跑第二遍：重复 umount、
+   重复删数据，比停得慢糟得多。原进程还活着就走正常宽限期 → `kill_hard`。
+3. **脚本起不来就退回发信号**，并且日志留痕。一条起不来的脚本不该让服务
+   卡在 STOPPING 等宽限期。
+
+测试判两件事，缺一件就没意义：脚本真跑了（`ran` 文件）+ 一个 `term-signal`
+都没发（`term-signal = USR1`，服务自己 trap 写 `sig` 文件）。只判前者的话，
+「既跑脚本又发信号」的实现照样过 —— 而那正是 dinit 排掉的语义。
+
+### C7. 僵尸不是活着的进程
+
+`kill(pid, 0)` 对僵尸照样成功。这坑同时咬了两处：
+
+- **hinit 自己**：`pilot_read_pidfile()` 拿僵尸 pid 当「真身还活着」，服务永远停在
+  UP；`pilot_alive_in()` 同理，停不掉。改成 `prim_pid_alive()`：读
+  `/proc/<pid>/stat`，从最后一个 `)` 往后取状态列，`Z` 算死。没有 `/proc` 的
+  chroot 读不到 stat 时退回 `kill(p,0)` —— 宁可乐观，也不能把活着的东西判死。
+- **集成测试**：第 7 组在 CI 上红了两次、本地绿。原因就是 `alive()` 用
+  `kill(pid,0)`：那些 daemon 是 hinit 的孙子，死在 runner 容器的 PID 1 底下，
+  收尸可以拖很久。判据在慢机器上随机失败，失败得毫无道理。
+
+`prim_pid_alive()` 里 `comm` 字段可能带空格和括号，所以要从**最后**一个 `)`
+往后找，不能从头找第一个。
 
 ### C5''. `bgprocess` 判死之前必须先问 pid-file
 

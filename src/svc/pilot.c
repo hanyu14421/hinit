@@ -246,6 +246,9 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
 
     s->pid    = p;
     s->pgid   = p;          /* setsid 保证它是组长 */
+    /* 新一轮生命期开始，停止命令的"跑过了"作废 —— 不然服务重启之后再停
+     * 就一条 stop 脚本都不跑，直接发信号。 */
+    s->stop_ran = 0;
     if (s->console_mode != CON_NONE) {
         console_acquire(s);
         s->console_held = 1;
@@ -354,7 +357,7 @@ static int pilot_read_pidfile(service_t *s)
     unsigned long p = 0;
     if (parse_uint(buf, 0x7fffffffUL, &p) < 0 || p == 0) return -EINVAL;
 
-    if (kill((pid_t)p, 0) < 0) return -ESRCH;
+    if (!prim_pid_alive((pid_t)p)) return -ESRCH;
     s->daemon_pid = (pid_t)p;
     return 0;
 }
@@ -371,7 +374,7 @@ int pilot_alive_in(const service_t *s)
     if (s->pgid > 0 && kill(-s->pgid, 0) == 0) return 1;
     /* daemon_pid 是上一轮探测从 pid-file 读到的，已经验过活着。
      * 这里再验一次，因为它可能在这期间死了 —— 而死掉的 pid 不该算"还在"。 */
-    if (s->daemon_pid > 0 && kill(s->daemon_pid, 0) == 0) return 1;
+    if (prim_pid_alive(s->daemon_pid)) return 1;
     return 0;
 }
 
@@ -723,6 +726,44 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
     /* -1 是 term-signal = none：dinit 允许"一个信号都不发，让它自己发现该退"。
      * 0 是没配 → 默认 SIGTERM。两者必须分开：none 是有意为之，不能因为 0
      * 是假值就悄悄变回 SIGTERM。 */
+    /* 配了停止命令就先跑它，一个信号都不发。dinit 原话是 "instead of
+     * signalling the service process" —— 不是"发完信号再跑一下"。
+     * 两条路都走的话，"到底是谁把它停掉的"在日志里永远说不清。 */
+    if (s->stop_argv && s->type != ST_SCRIPTED && !s->stop_ran) {
+        s->stop_ran        = 1;
+        s->stop_saved_pid  = s->pid;
+        s->stop_saved_pgid = s->pgid;
+        const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+                     : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
+                     : PRIM_OUT_NONE;
+        if (s->out_r >= 0) {
+            close(s->out_r);
+            s->out_r = -1;
+            s->out_reg = 0;
+            s->out_len = 0;
+        }
+        if (s->ready_r >= 0) { close(s->ready_r); s->ready_r = -1; s->ready_reg = 0; }
+        pid_t sp = 0;
+        int rd = -1;
+        int sr = prim_spawn_at(s->stop_argv, s->envp, NULL,
+                               s->working_dir, om, &rd, &sp);
+        if (sr < 0) {
+            /* 停止命令起不来，退回发信号 —— 一条起不来的脚本不该让服务
+             * 卡在 STOPPING 等宽限期。日志要留痕，否则读的人会以为
+             * "stop-command 生效了"。 */
+            s->stop_ran = 0;
+            svc_log(s, "stop command cannot start (%d), falling back to signal", sr);
+        } else {
+            s->out_r         = rd;
+            s->out_owner_pid = sp;
+            /* s->pid 让位给脚本：收尸靠它匹配（svcmgr 的 svc_find 按 pid）。
+             * 原进程的 pid 在 stop_saved_pid 里，宽限期到了靠它清场。 */
+            s->pid = sp;
+            svc_log(s, "stop command running (pid %d)", (int)sp);
+            return 0;
+        }
+    }
+
     const int tsig = s->term_sig < 0 ? 0 : (s->term_sig ? s->term_sig : SIGTERM);
 
     /* none 不是"发 0 号信号"（那只是探活，什么也不做）。直接进超时等

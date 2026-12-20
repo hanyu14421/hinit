@@ -487,6 +487,32 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     return 0;
 }
 
+int prim_pid_alive(pid_t p)
+{
+    if (p <= 0) return 0;
+
+    /* 活着的意思是"还能干活"，不是"pid 还没被回收"。僵尸对 kill(pid, 0)
+     * 照样成功 —— 而僵尸已经跑完了，只是在等收尸。把僵尸当活着，服务就会
+     * 永远停在 UP（pid-file 里那个 pid 死了、但收尸的人还没来）。
+     *
+     * 没有 /proc 的 chroot 读不到 stat：这时退回 kill(0)。宁可乐观，
+     * 也不能把活着的东西判死 —— 那会让服务被自己判成"结束了"。 */
+    char path[32];
+    char buf[256];
+    int n = snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+    if (n > 0 && (size_t)n < sizeof path) {
+        n = prim_read_file(path, buf, sizeof buf);
+        if (n > 0) {
+            /* comm 里可以有空格和括号，所以从最后一个 ')' 往后找状态列 */
+            const char *rp = strrchr(buf, ')');
+            if (rp && rp[1] == ' ')
+                return rp[2] != 'Z';
+            return 1;              /* 读到了但格式不认，不敢据此说它死了 */
+        }
+    }
+    return kill(p, 0) == 0;
+}
+
 int prim_reap(pid_t *out_pid, int *out_status)
 {
     int st = 0;

@@ -749,12 +749,15 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             s->cpus = c2;
 
         } else if (!strcmp(k, "stop-command")) {
-            /* 只有 scripted 用得上。别的类型写了就是误解了它的语义 ——
-             * dinit 对这种只 lint 警告，我们报错：一个永远不会执行的配置行
-             * 比一个不存在的配置行更值得说清楚。 */
-            if (s->type != ST_SCRIPTED) {
+            /* dinit 允许 process / bgprocess / scripted 三种。前两种里它
+             * 是"用这个命令停服务"（不给服务进程发信号），scripted 里是
+             * 停完后跑的清理脚本。internal/oneshot 写了没有执行者 ——
+             * 一个永远不会跑的配置行比一个不存在的配置行更该报错。 */
+            if (s->type != ST_SCRIPTED && s->type != ST_PROCESS &&
+                s->type != ST_BGPROCESS) {
                 perr(err, errlen, fname, lineno,
-                     "stop-command 只对 scripted 有效（当前 type 不是 scripted）");
+                     "stop-command 只对 process / bgprocess / scripted 有效"
+                     "（当前 type 不是这三种）");
                 return -EINVAL;
             }
             if (lex_split(v, cfg->stop_args[idx], cfg->stop_argv[idx], "stop-command",

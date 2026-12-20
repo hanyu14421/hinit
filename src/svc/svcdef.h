@@ -144,8 +144,16 @@ typedef struct service {
     const char *name;
     svc_type_t  type;
     char      **argv;
-    /* scripted 的停止脚本。NULL = 没有，停止时直接算完成 */
+    /* 停止脚本。NULL = 没有，停止时按 term-signal 走。
+     * scripted 用它做清理；process/bgprocess 用它"代替"发信号
+     * （dinit 原文 instead of signalling the service process）。 */
     char      **stop_argv;
+    /* 停止命令只跑一次。跑完原进程还活着也不能再跑第二遍 ——
+     * 一个 stop 脚本被调两次，好一点的重复 umount，糟一点的重复删数据。 */
+    int         stop_ran;
+    /* 跑停止命令时 s->pid 要让位给脚本（收尸靠它匹配，见 svcmgr）。
+     * 原服务的 pid/pgid 存这里：宽限期到了还要靠它们清场。 */
+    pid_t       stop_saved_pid, stop_saved_pgid;
     /* triggered：被 trigger 过没有。粘性 —— 置 1 之后不再回到 0 */
     int         triggered;
     restart_t   restart;

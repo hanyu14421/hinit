@@ -1099,11 +1099,24 @@ static void t_scripted(void)
     OK(cfg_parse(&cfg, 0, "sc", "type = scripted\n", err, sizeof err) == -EINVAL);
     OK(strstr(err, "缺 command") != NULL);
 
-    /* 别的类型写 stop-command：报错，别让它静默失效 */
+    /* process/bgprocess 也认 stop-command：dinit 里它是"用这个命令停服务"，
+     * 不是只给 scripted 的清理脚本。 */
     OK(cfg_parse(&cfg, 0, "p",
-                 "type = process\ncommand = /bin/true\nstop-command = /bin/true\n",
+                 "type = process\ncommand = /bin/true\nstop-command = /bin/false\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].stop_argv != NULL);
+    OK(strcmp(cfg.svcs[0].stop_argv[0], "/bin/false") == 0);
+
+    OK(cfg_parse(&cfg, 0, "b",
+                 "type = bgprocess\ncommand = /bin/true\nstop-command = /bin/false\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].stop_argv != NULL);
+
+    /* internal / oneshot 写了没有执行者：报错，别让它静默失效 */
+    OK(cfg_parse(&cfg, 0, "i",
+                 "type = internal\nstop-command = /bin/true\n",
                  err, sizeof err) == -EINVAL);
-    OK(strstr(err, "只对 scripted 有效") != NULL);
+    OK(strstr(err, "只对 process / bgprocess / scripted 有效") != NULL);
 }
 
 /* triggered：自己有就绪门 */

@@ -323,11 +323,17 @@ def ctl(*args):
                           capture_output=True, text=True, timeout=20)
 
 def alive(pid):
+    """活着 = 还能干活，不是"pid 还没被回收"。
+
+    kill(pid, 0) 对僵尸照样成功。测试里那些进程是 hinit 的孙子，
+    死在别人的 PID 1 底下（CI runner 的容器 init），收尸可以拖很久 ——
+    不排掉僵尸这条判据就会在慢机器上随机失败，而且失败得毫无道理。"""
     try:
-        os.kill(pid, 0)
-        return True
+        with open("/proc/%d/stat" % pid) as f:
+            st = f.read()
     except OSError:
         return False
+    return st.rsplit(")", 1)[1].split()[0] != "Z"
 
 def read_pid(path):
     for _ in range(200):
@@ -406,6 +412,59 @@ try:
     p7.wait(timeout=10)
 except subprocess.TimeoutExpired:
     p7.kill()
+
+# 8) stop-command 在 process 上 = 用它代替发信号。
+#
+#    这里判两件事，缺一件这组测试就没意义：
+#    ① 停止命令真的跑了（ran 文件）；
+#    ② 一个 term-signal 都没发（sig 文件不存在）。只判 ① 的话，一个"既跑
+#       脚本又发信号"的实现照样过 —— 而那正是 dinit 明确排掉的语义。
+sccfg = os.path.join(tmp, "sccfg")
+os.makedirs(sccfg)
+ep = os.path.join(tmp, "e.pid")
+ran = os.path.join(tmp, "e.ran")
+sig = os.path.join(tmp, "e.sig")
+with open(os.path.join(sccfg, "e.conf"), "w") as f:
+    f.write('type = process\nstop-timeout = 3\nterm-signal = USR1\n')
+    f.write('stop-command = /bin/sh -c "kill -9 $(cat %s); echo ran > %s"\n'
+            % (ep, ran))
+    # svclex 只认双引号（单引号不分组，整串会被按空格切成 8 个参数撞上限）。
+    # 所以外层双引号，里面给 trap 用单引号 —— sh 收得到原文，$$ 由它展开。
+    f.write('command = /bin/sh -c "echo $$ > %s; trap \'echo sig > %s\' USR1; '
+            'while :; do sleep 0.2; done"\n' % (ep, sig))
+scsock = os.path.join(tmp, "sc.sock")
+env8 = dict(os.environ, HINIT_DIR=sccfg, HINIT_SOCK=scsock,
+            HINIT_LOG_DIR=os.path.join(tmp, "sclog"), HINIT_NO_CGROUP="1")
+p8 = subprocess.Popen([HINIT, "--container"], env=env8,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      start_new_session=True)
+for _ in range(300):
+    if connectable(scsock):
+        break
+    time.sleep(0.02)
+
+def ctl8(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env8, HINIT_SOCK=scsock),
+                          capture_output=True, text=True, timeout=20)
+
+time.sleep(0.5)
+t0 = time.time()
+ok(ctl8("stop", "e").returncode == 0, "stop e（配了 stop-command）返回成功")
+for _ in range(200):
+    if '"state":"down"' in ctl8("status", "e").stdout:
+        break
+    time.sleep(0.05)
+el = time.time() - t0
+ok(os.path.exists(ran), "stop-command 被执行了")
+ok(not os.path.exists(sig), "配了 stop-command 就没发 term-signal（一个都没发）")
+ok(el < 2.0, "靠停止命令几秒内就停完，没等宽限期（%.2fs）" % el)
+ok('"state":"down"' in ctl8("status", "e").stdout, "e 落到 down")
+p8.terminate()
+try:
+    p8.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p8.kill()
 
 for pid in (pa, pb):
     try:
