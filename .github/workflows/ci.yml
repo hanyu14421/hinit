@@ -769,5 +769,5 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
+          # 没有 destroy 子命令，上一版写了它，日志里一条 Unknown command。
           sudo droidspaces --name=hinit-t stop || true
-          sudo droidspaces --name=hinit-t destroy || true
