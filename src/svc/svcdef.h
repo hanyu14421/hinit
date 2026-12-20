@@ -129,7 +129,12 @@ typedef struct service {
     int         triggered;
     restart_t   restart;
     uint64_t    restart_delay_ms;
-    unsigned    restart_max;          /* 0 = 无限 */
+    unsigned    restart_max;          /* 窗口内最多几次，0 = 无限 */
+    /* dinit 的 restart-limit-interval：restart_max 限的是"这个窗口内的次数"，
+     * 不是"连续次数"。默认 10 秒（上游 DEFAULT_RESTART_LIMIT_INTERVAL）。 */
+    uint64_t    restart_window_ms;
+    uint64_t    rl_start_ms;          /* 当前窗口起点，0 = 还没开窗 */
+    unsigned    rl_count;             /* 窗口内已重启次数 */
     uint64_t    stop_timeout_ms;      /* SIGTERM 到 SIGKILL 的宽限；0 = 默认 3000 */
     /* oneshot 的启动超时：0 = 不限。默认 60s，写在 svc_prepare 里。
      * 只对 oneshot 有意义 —— process 的"启动完成"就是 exec 成功，没有等待窗口。 */

@@ -136,6 +136,15 @@ static void t_dinit_values(void)
                  err, sizeof err) == 0);
     OK(cfg.svcs[0].restart_max == 7);
 
+    /* restart-limit-interval：窗口长度按秒 */
+    OK(cfg_parse(&cfg, 0, "w", "type = process\ncommand = /bin/t\nrestart-limit-interval = 30\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].restart_window_ms == 30000);
+    OK(cfg_parse(&cfg, 0, "w", "type = process\ncommand = /bin/t\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].restart_window_ms == 10000);       /* dinit 默认 */
+    OK(cfg_parse(&cfg, 0, "w", "type = process\ncommand = /bin/t\nrestart-limit-interval = 7200\n",
+                 err, sizeof err) == -EINVAL);        /* 超 1 小时 */
+
     /* run-as 写名字要留名字（initgroups 靠它），写数字不留 */
     OK(cfg_parse(&cfg, 0, "u", "type = process\ncommand = /bin/t\nrun-as = root\n",
                  err, sizeof err) == 0);

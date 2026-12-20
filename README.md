@@ -125,7 +125,8 @@ restart-delay = 500ms
 |---|---|---|
 | `restart` | `never` | `never` `on-fail` `always`；也认 dinit 的 `no` `false` `on-failure` `yes` `true` |
 | `restart-delay` | `0.2` | 时长（秒，见下） |
-| `restart-max` / `restart-limit-count` | `0` | 连续重启上限，0 = 不限 |
+| `restart-max` / `restart-limit-count` | `0` | **窗口内**重启上限，0 = 不限 |
+| `restart-limit-interval` | `10` | 重启上限的统计窗口（秒），到期计数归零 |
 | `stop-timeout` | `10` | 时长（秒），超时后 SIGKILL |
 | `start-timeout` | `60` | 时长（秒），仅 `oneshot`，0 = 不限 |
 | `term-signal` | `TERM` | 停止信号，带不带 `SIG` 前缀都认；`none` = 一个信号都不发，等超时 |

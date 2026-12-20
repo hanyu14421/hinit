@@ -101,8 +101,8 @@ s->stop_timeout_ms : 3000`）挪回 `svcdef.c` 的默认值区 —— 配置层�
 
 | 项 | dinit | hinit | 状态 |
 |---|---|---|---|
-| 重启上限 | `restart-limit-count`，默认 **3** | `restart-max`，默认 0（不限） | 键名**已修**（别名）；默认值和窗口未做 |
-| 重启窗口 | `restart-limit-interval`，默认 **10 秒** | **没有** | 未做 |
+| 重启上限 | `restart-limit-count`，默认 **3** | `restart-max` / `restart-limit-count`，默认 0（不限） | 键名和窗口**已修**；默认值仍是 0 |
+| 重启窗口 | `restart-limit-interval`，默认 **10 秒** | 同名键，默认 **10 秒** | **已修** |
 | 终止信号 | `term-signal = TERM`（无 `SIG` 前缀），还有 `none` | 只有 `SIGTERM` 形式 | **已修** |
 | OOM 调整 | `oom-score-adj` | `oom-adj` | **已修**（别名） |
 | `nice` 越界 | 钳制到系统范围，**不报错** | 报错拒绝 | **已修** |
@@ -112,8 +112,21 @@ s->stop_timeout_ms : 3000`）挪回 `svcdef.c` 的默认值区 —— 配置层�
 一个每 11 秒崩一次、每次都重启的服务，在 dinit 下永远不受限，在 hinit 下
 `restart-max = 3` 会把它停掉。
 
-键名别名已经认了，但**窗口语义还没实现** —— 现在 `restart-limit-count = 3`
-的效果仍然是"连续 3 次"。这是 B 级里唯一还开着的一条。
+**已修**：键名别名照认，而且限的是"窗口内次数"而不是"连续次数"。窗口到期
+计数归零，所以"偶尔崩一次"的服务永远攒不到上限。
+
+实测对照（`restart-limit-count = 1`、`restart-delay = 3`、每次启动立刻退出）：
+
+| `restart-limit-interval` | 11 秒后 restarts | 是否放弃 |
+|---|---|---|
+| 2 秒（比重启间隔短） | 3 | **否** —— 每次崩都在新窗口 |
+| 30 秒（比重启间隔长） | 2 | **是** —— 第二次就在同一窗口内超限 |
+
+修复前两种配置都在第二次崩时放弃，因为数的是"连续几次"。
+
+唯一剩下的差异是**默认值**：dinit 默认 `restart-limit-count = 3`，hinit 保持 0
+（不限）。改成 3 会让"没配重启上限"的服务莫名停掉，这是行为变更，不在这次
+范围里。
 
 `term-signal` 修复后带不带 `SIG` 前缀都认，`none` 表示一个信号都不发
 （`s->term_sig = -1`，`pilot_stop` 直接进超时等 SIGKILL）。`none` 不能用 0 表示

@@ -149,6 +149,9 @@ void svc_prepare(service_t *s)
     s->sock_owned = 0;
     s->restarts = 0;
     s->next_ms  = 0;
+    s->rl_start_ms = 0;             /* 窗口跟着运行时一起清：换了 desired 再回来
+                                     * 时不该还背着上一轮的次数 */
+    s->rl_count    = 0;
     s->probe_ms = 0;
     s->done     = 0;
     s->stop_deadline_ms = 0;
@@ -439,6 +442,7 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->start_timeout_ms = 60000;
     s->stop_timeout_ms  = 10000;
     s->restart_delay_ms = 200;
+    s->restart_window_ms = 10000;        /* dinit: restart-limit-interval 默认 10 秒 */
     s->out_mode         = OUT_JOURNAL;
     s->working_dir      = NULL;
     s->term_sig         = SIGTERM;
@@ -1003,6 +1007,15 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                 return -EINVAL;
             }
             s->restart_max = (unsigned)n;
+
+        } else if (!strcmp(k, "restart-limit-interval")) {
+            unsigned long long n;
+            if (lex_duration(v, &n) < 0 || n > 3600000ULL) {
+                perr(err, errlen, fname, lineno,
+                     "restart-limit-interval 超范围 '%s'（0–3600 秒）", v);
+                return -EINVAL;
+            }
+            s->restart_window_ms = n;
 
         } else if (!strcmp(k, "stop-timeout")) {
             unsigned long long n;
