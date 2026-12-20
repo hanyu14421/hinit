@@ -355,12 +355,73 @@ jobs:
           grep -q "chained: pid1=1 " boot.log   # $$=1 = 这个脚本就是 PID 1
           grep -qE "Power down|shutting down" boot.log
 
+      # 这一条是 docker 给不了的。
+      #
+      # 容器里 reboot(2) 不是"重启容器"，是返回 -EPERM：不是初始 PID namespace
+      # 的 init 拿 CAP_SYS_BOOT 也没用，内核在 __do_sys_reboot 开头就挡掉了。
+      # 所以 SVCMGR_REBOOT -> RB_AUTOBOOT 这条路，在 docker 里无论怎么写都是
+      # 一条测不到的语句 —— 它跑到了也不会有效果，看不出对不对。
+      #
+      # 虚拟机里它是真的：hinit 调 reboot(RB_AUTOBOOT)，内核重启，qemu 重新
+      # 加载 initramfs，init 再跑一遍。于是能验的不只是"调了 reboot"，
+      # 而是"重启之后还能起来" —— 后者才是 PID 1 的真要求。
+      #
+      # 走 hinitctl shutdown reboot：控制面 -> SVCMGR_REBOOT -> RB_AUTOBOOT。
+      - name: Reboot from PID 1 and come back up
+        run: |
+          set -eu
+          # 触发方式选控制面，不选信号。SIGINT 虽然是 Ctrl-Alt-Del 的真实路径，
+          # 但它是"PID 1 该不该收到这个信号"的问题，不是"收到以后做了什么"；
+          # 内核给 init 的 SIGNAL_UNKILLABLE 保护会让这类断言时绿时红。
+          # shutdown reboot 走的是 socket -> SVCMGR_REBOOT，确定送得到。
+          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\nmkdir -p /run\n(sleep 5; /hinitctl shutdown reboot) &\nexec /hinit\n' \
+            > initramfs/init
+          # 配置也必须换：上面那份带 chain-to，而 chain-to 是在 boot_late 之前
+          # 无条件 exec 的（init.c:183），chain 里是 poweroff -f —— 留着它，
+          # "重启"这一轮就永远走不到 reboot(2)，只会关机退出，测试会看到只启动一次。
+          # dinit 的 chain-to 本来也覆盖 reboot，所以这不是 bug，是得选对配置。
+          printf 'type = process\ncommand = /bin/sh -c "sleep 60"\n' \
+            > initramfs/etc/hinit.d/demo.conf
+          chmod +x initramfs/init
+          ( cd initramfs && find . | cpio -o -H newc --quiet | gzip -9 ) > initramfs-reboot.cpio.gz
+
+          kernel="$PWD/vmlinuz"
+          # 不加 -no-reboot：guest 重启以后要继续跑，我们要看的是"第二次也起来了"。
+          # timeout 是唯一的出口 —— 第二轮又会 kill -INT，会一直转下去。
+          timeout 45 qemu-system-x86_64 -kernel "$kernel" -initrd initramfs-reboot.cpio.gz \
+            -append "console=ttyS0 panic=-1 quiet" -nographic \
+            -m 512 -smp 1 -nic none 2>&1 | tee reboot.log || true
+
+          echo "--- 启动次数 ---"
+          grep -c "loaded 1 services" reboot.log || true
+
+          # 两次启动 = 真的重启过。一次都不多说明 reboot 没生效（或内核没重启
+          # 就 panic 了），两次以上也正常（第二轮还会再 kill -INT）。
+          boots=$(grep -c "loaded 1 services" reboot.log || true)
+          test "$boots" -ge 2 \
+            || { echo "::error::只启动过 $boots 次 —— SIGINT 没有走到 reboot(RB_AUTOBOOT)"; tail -40 reboot.log; exit 1; }
+
+          # 每一轮都必须把服务真的带起来，不能是"重启了一个空壳"。
+          ok=$(grep -c "run-as 后端: file" reboot.log || true)
+          test "$ok" -ge 2 \
+            || { echo "::error::启动 $boots 次但只有 $ok 次真的加载了配置"; tail -40 reboot.log; exit 1; }
+
+          # reboot(2) 失败时会退回 poweroff（init.c:107），那也只会启动一次，
+          # 上面的 boots 断言已经拦住了。这里补一条更直接的线索：
+          if grep -q "reboot(0x" reboot.log; then
+            echo "::error::reboot(2) 报了错，说明 RB_AUTOBOOT 没被内核接受"
+            grep "reboot(0x" reboot.log
+            exit 1
+          fi
+
       - name: Keep boot log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: qemu-boot-log
-          path: boot.log
+          path: |
+            boot.log
+            reboot.log
           if-no-files-found: ignore
 
 
