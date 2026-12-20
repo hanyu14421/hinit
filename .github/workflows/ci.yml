@@ -672,23 +672,32 @@ jobs:
       - name: Install Droidspaces
         run: |
           set -eu
-          # 不走 releases/download：那条路径在 runner 上是 curl -f 静默失败
-          # （同一个 URL 本地是 200），而且 -f 会把状态码一起吃掉。改走 API
-          # 拿 asset 的 api url，再带 Accept: octet-stream 跟随 302 到存储，
-          # 并把 http 状态码打出来 —— 下次再红能直接看见是几。
-          # 带 token：匿名调 api.github.com 是 60 次/小时、按 IP 共享，
-          # 上一轮就是这么 403 的（curl: (22)），而 -f 把 body 一起吃了，
-          # 只剩一个 JSONDecodeError。公开 release 用 runner 的 token 读就够。
-          hdr="Authorization: Bearer ${GITHUB_TOKEN:-}"
+          # 两条路，因为 GitHub 这两条会分别以不同方式翻车：
+          #   1) api.github.com —— 匿名 60 次/小时按 runner 出口 IP 共享，
+          #      会间歇 403。runner 自带的 GITHUB_TOKEN 是仓库级 installation
+          #      token，调别的仓库是 Bad credentials，比匿名更糟。
+          #   2) releases/download —— 302 到 objects，不经过 API 限流，但也会
+          #      偶发失败。
+          # 两条都走一遍，谁成谁算，状态码和字节数一律打出来。
+          dl="https://github.com/ravindu644/Droidspaces-OSS/releases/download/v7.6.0/droidspaces-v7.6.0-863eed3c.tar.gz"
           api="https://api.github.com/repos/ravindu644/Droidspaces-OSS/releases/tags/v7.6.0"
           py='import json,sys;d=json.load(sys.stdin);a=[x for x in d.get("assets",[]) if x["name"].endswith(".tar.gz")];print(a[0]["url"] if a else "")'
-          aurl=$(curl -sS -H "$hdr" "$api" | python3 -c "$py" || true)
-          test -n "$aurl" || { echo "::error::拿不到 asset url"; curl -sS -H "$hdr" "$api" | head -c 300; echo; exit 1; }
-          echo "asset: $aurl"
-          code=$(curl -sSL --retry 5 --retry-all-errors -H 'Accept: application/octet-stream' \
-            -o ds.tar.gz -w '%{http_code}' "$aurl" || echo 000)
-          echo "download: http=$code size=$(wc -c < ds.tar.gz 2>/dev/null || echo 0)"
-          test "$code" = "200" || { echo "::error::下载失败 http=$code"; exit 1; }
+
+          code=000
+          aurl=$(curl -sS --retry 3 --retry-all-errors --retry-delay 2 "$api" | python3 -c "$py" || true)
+          echo "api asset: ${aurl:-<none>}"
+          if [ -n "$aurl" ]; then
+            code=$(curl -sSL --retry 5 --retry-all-errors --retry-delay 2 \
+              -H 'Accept: application/octet-stream' -o ds.tar.gz -w '%{http_code}' "$aurl" || echo 000)
+            echo "download via api: http=$code size=$(wc -c < ds.tar.gz 2>/dev/null || echo 0)"
+          fi
+          if [ "$code" != "200" ]; then
+            code=$(curl -sSL --retry 5 --retry-all-errors --retry-delay 2 -A 'hinit-ci/1' \
+              -o ds.tar.gz -w '%{http_code}' "$dl" || echo 000)
+            echo "download via releases: http=$code size=$(wc -c < ds.tar.gz 2>/dev/null || echo 0)"
+          fi
+          test "$code" = "200" || { echo "::error::两条下载路径都失败 http=$code"; exit 1; }
+
           tar -xzf ds.tar.gz
           # 解出来是 <顶层目录>/x86_64/droidspaces，三层；maxdepth 2 找不着，
           # 而 set -e 下那只是一行没有输出的 exit 1。
