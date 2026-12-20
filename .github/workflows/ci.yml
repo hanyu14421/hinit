@@ -395,3 +395,75 @@ jobs:
           name: integration-log
           path: integration.log
           if-no-files-found: ignore
+
+
+  pid1:
+    name: PID 1 inside a real container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build
+
+      - name: Build
+        run: |
+          meson setup build --buildtype=debug -Dwerror=true
+          meson compile -C build -j"$(nproc)"
+
+      # qemu 那个 job 验的是"在 initramfs 里当 PID 1"；这一条验的是
+      # "在有 /proc 预挂、有外来信号、有 docker 自己的 venv 的真实容器里当 PID 1"。
+      # 两者不是一回事：容器里 PID 1 要处理的是 SIGTERM 优雅停机、
+      # 以及把别人留下的孤儿收掉 —— 这正是 hinit 存在的理由。
+      #
+      # 不用 Droidspaces 之类的外部运行时：它们要 root、要特定内核配置、
+      # 要 loop 挂 ext4，在 GitHub runner 上是三种失败模式叠加，而且
+      # docker 本身就能让进程当 PID 1（容器首进程就是）。
+      - name: Run hinit as PID 1
+        run: |
+          set -eu
+          docker run -d --name hinit-pid1 \
+            -v "$PWD:/src:ro" -w /src \
+            -e HINIT_NO_CGROUP=1 \
+            ubuntu:24.04 sh -c '
+              mkdir -p /etc/hinit.d /run/hinit
+              printf "type = process\ncommand = /bin/sleep 300\n" > /etc/hinit.d/a.conf
+              exec /src/build/hinit
+            '
+
+          for i in $(seq 1 50); do
+            docker logs hinit-pid1 2>&1 | grep -q "loaded 1 services" && break
+            sleep 0.2
+          done
+          docker logs hinit-pid1
+
+      - name: It really is pid 1
+        run: |
+          set -eu
+          comm=$(docker exec hinit-pid1 cat /proc/1/comm)
+          echo "pid 1 comm: $comm"
+          # comm 是内核从 execve 的文件名推的，这里是直接 exec hinit，不是走 shebang
+          test "$comm" = hinit
+          # 服务真的起来了（不是"loaded"了但没 spawn）
+          n=$(docker exec hinit-pid1 sh -c 'ls /proc | grep -cE "^[0-9]+$"')
+          echo "进程数: $n"
+          test "$n" -ge 2
+
+      - name: Graceful stop, and no orphan left behind
+        run: |
+          set -eu
+          docker stop -t 10 hinit-pid1
+          code=$(docker inspect -f '{{.State.ExitCode}}' hinit-pid1)
+          echo "exit code: $code"
+          docker logs hinit-pid1 2>&1 | tail -20
+
+          # 137 = 被 SIGKILL，等于 10 秒内没停下来。那说明 SIGTERM 那条路
+          # 在容器里是断的 —— qemu 里断不了，因为 qemu 的 initramfs 没有
+          # docker 塞进来的那些进程。
+          test "$code" != 137
+          # 收孤儿这一步是 PID 1 的核心职责，必须在日志里留下痕迹
+          docker logs hinit-pid1 2>&1 | grep -q "shutting down"

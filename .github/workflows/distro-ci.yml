@@ -110,12 +110,6 @@ jobs:
           - { distro: ubuntu,  image: "ubuntu:24.04",               arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
           - { distro: ubuntu,  image: "ubuntu:24.04",               arch: aarch64, libc: glibc, static: false, runner: ubuntu-24.04-arm }
           - { distro: arch,    image: "archlinux:base-devel",       arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
-          # Arch 官方只有 x86_64。aarch64 上那是另一个发行版（Arch Linux ARM），
-          # 没有官方 library 镜像 —— archlinux/archlinux 的 base-devel 只有 amd64。
-          # menci/archlinuxarm 是按 ALARM 包每天重建的多架构镜像，是现有唯一
-          # 还在跟进上游的选择；agners/archlinuxarm 停更在 2021-05。
-          # upstream: 让预检知道这一行的包源在 GitHub 故障域之外。
-          - { distro: arch,    image: "menci/archlinuxarm:base-devel", arch: aarch64, libc: glibc, static: false, runner: ubuntu-24.04-arm, upstream: archlinuxarm }
           - { distro: alpine,  image: "alpine:edge",                arch: x86_64,  libc: musl,  static: true,  runner: ubuntu-24.04 }
           - { distro: alpine,  image: "alpine:edge",                arch: aarch64, libc: musl,  static: true,  runner: ubuntu-24.04-arm }
           - { distro: debian,  image: "debian:13",                  arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
@@ -132,29 +126,6 @@ jobs:
             echo "runner_arch=$(uname -m)"
             echo "target_libc=${{ matrix.libc }}"
           } | tee evidence/environment.txt
-
-      - name: Upstream package source
-        if: matrix.upstream == 'archlinuxarm'
-        run: |
-          # ALARM 的包源不在 GitHub 的故障域里。2026-12-20 从开发机探测时整站
-          # 503（"upstream connect error or disconnect/reset before headers"），
-          # 镜像拉得下来，但 pacman 一个包都装不上。这个探针把那种情形报成
-          # "上游不可达"而不是"编译失败" —— 两种红的含义完全不同，混在一起
-          # 会让人去翻代码找一个不在代码里的问题。
-          set -eu
-          for url in \
-            https://mirror.archlinuxarm.org/os/ \
-            https://eu.mirror.archlinuxarm.org/os/ \
-            https://us.mirror.archlinuxarm.org/os/ ; do
-            if curl -fsI --max-time 20 "$url" -o /dev/null; then
-              echo "reachable: $url"
-              exit 0
-            fi
-            echo "unreachable: $url"
-          done
-          echo "::error::Arch Linux ARM 包源全部不可达（上游故障），本 job 无法验证编译。"
-          echo "这不是 hinit 的失败：runner 和代码都没动，上游恢复后重跑即可。"
-          exit 1
 
       - name: Start target container
         run: |
@@ -268,5 +239,120 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: distro-${{ matrix.distro }}-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: warn
+
+  arch-arm64:
+    name: arch / aarch64 / LXC rootfs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install helpers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xz-utils
+
+      # 两条路都堵着，才用第三条:
+      #   - archlinux/archlinux 官方镜像只有 amd64（Arch 官方不发 aarch64）
+      #   - Arch Linux ARM 的发布站 2026-12-20 整站 503
+      #     （"upstream connect error or disconnect/reset before headers"）
+      # LXC 的镜像服务器由 linuxcontainers.org 自己构建，不在 ALARM 的故障域里，
+      # 而且 index-system 给出的是稳定接口，不用去猜版本号。
+      - name: Fetch Arch Linux ARM rootfs from LXC images
+        run: |
+          set -eu
+          line=$(curl -fsS https://images.linuxcontainers.org/meta/1.0/index-system \
+            | awk -F';' '$1=="archlinux" && $3=="arm64" && $4=="default"' | tail -1)
+          test -n "$line" || { echo "::error::index-system 里没有 archlinux/arm64/default"; exit 1; }
+          echo "build: $line"
+
+          # index-system 的路径带裸冒号，直接拼进 URL 会 414（URI Too Long）。
+          # 列目录时冒号是 %3A，这里照做。
+          path=$(echo "$line" | cut -d';' -f6 | sed 's/:/%3A/g')
+          echo "path: $path"
+
+          # rootfs.* 在 images.linuxcontainers.org 上是 302，而 location 头是
+          # 一个畸形的多值：
+          #   location: https, https://sgp1mirror01.do.images.../rootfs.tar.xz
+          # 逗号前那个裸 "https" 会被 curl -L 当成相对 URL，拼成 414 的死循环。
+          # 所以显式取最后一个逗号后的地址，自己跟。
+          loc=$(curl -fsSI "https://images.linuxcontainers.org${path}rootfs.tar.xz" \
+            | sed -n 's/^[Ll]ocation: //p' | tr -d '\r')
+          test -n "$loc" || { echo "::error::拿不到 rootfs 的 location"; exit 1; }
+          url=$(echo "$loc" | awk -F', ' '{print $NF}')
+          case "$url" in https://*) ;; *) echo "::error::不像 URL: $url"; exit 1 ;; esac
+          echo "mirror: $url"
+
+          curl -fsSL "$url" -o rootfs.tar.xz
+          file rootfs.tar.xz
+          xz -t rootfs.tar.xz            # 截断的下载在这里就必须失败，别拖到 import
+
+          # 172 MB 的 rootfs 收成镜像。docker import 要 tar 流，不能给 xz。
+          xz -dc rootfs.tar.xz | docker import - archarm-ci:latest
+          docker run --rm --platform linux/arm64 archarm-ci:latest \
+            sh -c 'uname -m; grep ^Architecture /etc/pacman.conf'
+
+      # ALARM 的默认 mirrorlist 只有一行，指向那个 503 的站：
+      #   Server = http://mirror.archlinuxarm.org/$arch/$repo
+      # 换成清华 TUNA（核过：aarch64/{core,extra,alarm} 三个库都在，
+      # meson 1.12.1 / clang 23 / gcc 16 都能装）。
+      # 这里不换成它自己的站点，是因为"能装包"和"能下 rootfs"是两件独立的事，
+      # 只有分开取才能各自有兜底。
+      - name: Point pacman at a mirror that answers
+        run: |
+          set -eu
+          docker run --rm --platform linux/arm64 archarm-ci:latest sh -euc '
+            sed -i "s|^Server = .*|Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/\$arch/\$repo|" \
+              /etc/pacman.d/mirrorlist
+            cat /etc/pacman.d/mirrorlist
+            pacman-key --init >/dev/null 2>&1 || true
+            pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
+            pacman -Syu --noconfirm
+            pacman -S --noconfirm --needed meson ninja clang pkgconf python gcc
+            meson --version; ninja --version
+            gcc --version | head -1; clang --version | head -1
+          '
+
+      - name: Build and test
+        run: |
+          set -eu
+          mkdir -p evidence
+          docker run --rm --platform linux/arm64 -v "$PWD:/src" -w /src archarm-ci:latest sh -euc '
+            test "$(uname -m)" = aarch64
+            run_one() {
+              cc="$1"; bt="$2"
+              dir="bdir/$cc-$bt"
+              echo "::group::$cc / $bt"
+              if [ "$cc" = gcc ]; then export CC=gcc; unset AR RANLIB
+              else
+                export CC=clang
+                command -v llvm-ar >/dev/null 2>&1 && export AR=llvm-ar RANLIB=llvm-ranlib
+              fi
+              if [ "$bt" = release ]; then
+                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true
+              else
+                meson setup "$dir" --buildtype=debug -Dwerror=true
+              fi
+              meson compile -C "$dir" -j2
+              meson test -C "$dir" --print-errorlogs --num-processes 2
+              echo "::endgroup::"
+            }
+            run_one gcc debug
+            run_one gcc release
+            run_one clang debug
+            run_one clang release
+            ./checks/checks.sh .
+            ./checks/layers.sh src
+          ' 2>&1 | tee evidence/arch-aarch64-build.log
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-aarch64
           path: evidence/
           if-no-files-found: warn
