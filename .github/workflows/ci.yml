@@ -587,7 +587,7 @@ jobs:
             printf 'type = oneshot\ncommand = /bin/sh -c "id -u > %s/id; id -G >> %s/id; id -un >> %s/id"\nrun-as = nobody\n' \
               "$d" "$d" "$d" > "$d/etc/hinit.d/probe.conf"
             set +e
-            sudo env HINIT_CTL_PATH="$d/h.sock" HINIT_LOG_DIR="$d/log" \
+            sudo env HINIT_DIR="$d/etc/hinit.d" HINIT_CTL_PATH="$d/h.sock" HINIT_LOG_DIR="$d/log" \
               /usr/bin/timeout 8 "$bin" --container > "$d/out" 2>&1
             set -e
             sudo cat "$d/out"
@@ -607,7 +607,8 @@ jobs:
           printf 'type = oneshot\ncommand = /bin/true\nrun-as = no_such_user_9f3\n' \
             > /tmp/rasbad/etc/hinit.d/bad.conf
           set +e
-          sudo env HINIT_CTL_PATH=/tmp/rasbad/h.sock HINIT_LOG_DIR=/tmp/rasbad/log \
+          sudo env HINIT_DIR=/tmp/rasbad/etc/hinit.d HINIT_CTL_PATH=/tmp/rasbad/h.sock \
+            HINIT_LOG_DIR=/tmp/rasbad/log \
             /usr/bin/timeout 8 ./build/hinit --container > /tmp/rasbad/out 2>&1
           set -e
           sudo cat /tmp/rasbad/out
