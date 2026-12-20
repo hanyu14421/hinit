@@ -777,6 +777,57 @@ jobs:
           grep -q "ready notification timeout" /tmp/rn/h.out \
             || { echo "::error::超时日志没说清是就绪超时（和启动脚本超时混在一起）"; exit 1; }
 
+      # console 整块：七键里三键有仲裁语义（runs/starts/shares），其余四键
+      # 要么认了不做事（unmask-intr / starts-rwfs）、要么明确拒绝（inittab-*）。
+      # runner 上没有 /dev/console，正好能测"没有控制台时不假装能跑"这条 ——
+      # 这是本轮在真机上撞到的坑：服务静静躺着 down，日志一行没有。
+      - name: console 三键（无 /dev/console 时必须拒绝，而不是静默排队）
+        run: |
+          set -e
+          rm -rf /tmp/cn; mkdir -p /tmp/cn/etc/hinit.d
+          cat > /tmp/cn/etc/hinit.d/c.conf <<'EOS'
+          type = process
+          command = /bin/sh -c "exec sleep 30"
+          runs-on-console
+          EOS
+          export HINIT_DIR=/tmp/cn/etc/hinit.d HINIT_SOCK=/tmp/cn/h.sock \
+                 HINIT_LOG_DIR=/tmp/cn/log
+          set +e
+          ./build/hinit --container > /tmp/cn/h.out 2>&1
+          rc=$?
+          set -e
+          cat /tmp/cn/h.out
+          if [ -f /dev/console ]; then
+            echo "这台机上有 /dev/console，本 step 的前提不成立"; exit 0
+          fi
+          [ "$rc" != "0" ] || { echo "::error::没有 /dev/console，配了 runs-on-console 的服务却让 init 正常跑起来了"; exit 1; }
+          grep -q "console" /tmp/cn/h.out \
+            || { echo "::error::拒绝了，但没说是因为 console"; exit 1; }
+
+          # starts-on-console 对 process 型没有可观察语义（exec 即启动完成，
+          # 拿到手的瞬间就要还回去）—— 写错了必须报错，不能悄悄当 runs 用。
+          printf 'type = process\ncommand = /bin/true\nstarts-on-console\n' \
+            > /tmp/cn/etc/hinit.d/c.conf
+          set +e
+          ./build/hinit --container > /tmp/cn/h2.out 2>&1
+          rc=$?
+          set -e
+          cat /tmp/cn/h2.out
+          [ "$rc" != "0" ] || { echo "::error::starts-on-console 用在 process 上没被拒绝"; exit 1; }
+          grep -q "bgprocess/scripted" /tmp/cn/h2.out \
+            || { echo "::error::拒绝了，但没说清只对 bgprocess/scripted 有意义"; exit 1; }
+
+          # inittab-id 要写 utmp：明确拒绝（认了不写等于宣称没做的事）
+          printf 'type = process\ncommand = /bin/true\ninittab-id = 1\n' \
+            > /tmp/cn/etc/hinit.d/c.conf
+          set +e
+          ./build/hinit --container > /tmp/cn/h3.out 2>&1
+          rc=$?
+          set -e
+          cat /tmp/cn/h3.out
+          [ "$rc" != "0" ] || { echo "::error::inittab-id 没被拒绝"; exit 1; }
+          grep -q "utmp" /tmp/cn/h3.out || { echo "::error::拒绝了但没说清是为了 utmp"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝

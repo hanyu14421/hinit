@@ -1,6 +1,7 @@
 #include "svc/svcdef.h"
 #include "core/parse.h"
 #include "svc/svcid.h"
+#include "svc/svccon.h"
 #include "svc/svclim.h"
 #include "svc/svclex.h"
 #include "core/prim.h"
@@ -341,6 +342,8 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->log_mode         = 0644;
     s->log_uid          = (uid_t)-1;
     s->log_gid          = (gid_t)-1;
+    s->console_mode     = CON_NONE;
+    s->console_held     = 0;
     s->cg_name[0]       = '\0';
     s->cg_shared        = 0;
     s->ready_kind       = READY_NONE;
@@ -519,6 +522,18 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             if (kl && k[kl - 1] == '+') { k[kl - 1] = '\0'; lex_rtrim(k); }
             v = lex_lead(eq + 1);
             lex_rtrim(v);
+        }
+
+        /* console 那组键先试。它们和其余键没有先后关系，单独一个函数 ——
+         * 但必须在链外调用：放进 else-if 里，第一个不匹配的键就会把 cr
+         * 留在上一次的值上，后面的键全部走错分支。 */
+        {
+            const int cr = svc_parse_console_key(k, v, s, fname, lineno, err, errlen);
+            if (cr < 0) return -EINVAL;
+            /* goto 而不是 continue：continue 会跳到 while 顶上，跳过循环
+             * 末尾的 p = eol + 1，于是同一行被反复解析 —— 一个配了
+             * runs-on-console 的服务会让 init 在解析阶段空转不返回。 */
+            if (cr > 0) goto next_line;
         }
 
         if (!strcmp(k, "type")) {
@@ -1151,6 +1166,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
         }
 
         if (!eol) break;
+    next_line:
         p = eol + 1;
     }
 
@@ -1263,5 +1279,9 @@ int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
             return -EINVAL;
         }
     }
+
+    /* 跨键校验必须放在这里：type 和 console 键谁先写是不定的，
+     * 解析到 console 那一行时 type 可能还没读到。 */
+    if (cfg->n > 0 && svc_check_console(cfg, err, errlen) < 0) return -EINVAL;
     return 0;
 }

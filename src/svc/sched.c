@@ -1,4 +1,5 @@
 #include "svc/sched.h"
+#include "svc/console.h"
 
 #include "core/prim.h"
 #include <errno.h>
@@ -10,6 +11,11 @@
  * 退避中的依赖不算满足 —— 但它迟早会起，所以只是"这轮不满足"，不是"永远不满足"。 */
 static int deps_ok(const service_t *svcs, int n, const service_t *s)
 {
+    /* console 和依赖是同一类拦阻：都表示"现在还不能起"，都不是失败。
+     * 放在同一个函数里，是因为两个调用点（首轮和重试轮）只认这一个判据 ——
+     * 在调用点各加一次，早晚会有一处漏掉，那时独占就成了空话。 */
+    if (!console_ready(s)) return 0;
+
     for (int k = 0; k < s->ndeps; k++) {
         const int d = s->dep_idx[k];
         if (d < 0 || d >= n) continue;
@@ -173,6 +179,16 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  * 之后还在，所以在这里按它结算，六个出口一处不漏。 */
                 if (s->stop_cause == SC_START_TIMEOUT)
                     sched_settle_stop(s, now);
+
+                /* 被 console 挡住的排队要留一行。dinit 也只在这里静一下 ——
+                 * 但它的目标是真机，console 永远在；hinit 的目标里包括
+                 * 没有控制台的容器，静默排队在那儿看起来就是"卡住了"。 */
+                if (s->desired == D_UP && !s->console_warned &&
+                    s->console_mode != CON_NONE && !console_ready(s)) {
+                    svc_log(s, "waiting for console（%s 正占用，不抢占）",
+                            console_owner() ? console_owner() : "/dev/console 不可用");
+                    s->console_warned = 1;
+                }
 
                 if (s->desired != D_UP || s->settled || now < s->next_ms)
                     break;

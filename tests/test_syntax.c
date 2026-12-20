@@ -8,6 +8,7 @@
 #include "svc/svcdef.h"
 #include "core/prim.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -215,6 +216,19 @@ static void t_limits_keys(void)
                  err, sizeof err) < 0);
     OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\nioprio = rt:1\n",
                  err, sizeof err) < 0);
+
+    /* 溢出：strtol 返回 LONG_MAX（是正数），只看符号会把它当有效上限收下 */
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\n"
+                 "rlimit-data = 99999999999999999999999999999999\n", err, sizeof err) < 0);
+    /* 尾巴是空的 ":"：不拒就会把漏写的 hard 悄悄补成 soft */
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\n"
+                 "rlimit-data = 100:\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\n"
+                 "rlimit-data = :100\n", err, sizeof err) < 0);
+    /* 上限附近仍要能过：LONG_MAX 本身是合法值（内核会当 RLIM_INFINITY 之外的最大） */
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\n"
+                 "rlimit-data = 9223372036854775807\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].rl_data[0] == LONG_MAX);
 
     /* log-type / logfile */
     OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\n"

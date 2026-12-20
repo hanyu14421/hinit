@@ -90,6 +90,7 @@ spawn_opts_t spawn_opts_blank(void)
     o.log_gid = (gid_t)-1;
     o.ready_w = -1;
     o.ready_fd = -1;
+    o.console_fd = -1;
     for (int i = 0; i < 3; i++) { o.rl_soft[i] = -1; o.rl_hard[i] = -1; }
     return o;
 }
@@ -353,6 +354,16 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
                 (void)dup2(dn, STDERR_FILENO);
                 if (dn > STDERR_FILENO) close(dn);
             }
+        }
+
+        /* console 覆盖 0/1/2，必须排在 /dev/null 和 out_mode 之后 ——
+         * 那两处都会 dup2 到 0/1/2，先接 console 再被踩等于没接。
+         * 一个在 console 上的服务，输入输出就是终端本身，没有第二份。 */
+        if (o->console_fd >= 0) {
+            (void)dup2(o->console_fd, STDIN_FILENO);
+            (void)dup2(o->console_fd, STDOUT_FILENO);
+            (void)dup2(o->console_fd, STDERR_FILENO);
+            if (o->console_fd > STDERR_FILENO) close(o->console_fd);
         }
 
         /* 就绪管道：交给服务，然后让它活到 exec。

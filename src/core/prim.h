@@ -96,6 +96,11 @@ typedef struct {
     int         ready_w;
     int         ready_fd;
     const char *ready_name;
+
+    /* console fd：>=0 时 0/1/2 全部 dup2 到它，out_mode 作废。
+     * console 是唯一一处"输出目的地和日志目的地是同一个地方"的情形，
+     * 两套重定向同时打开只会互相踩。 */
+    int         console_fd;
 } spawn_opts_t;
 
 /* 全哨兵的 spawn_opts。所有调用点必须从这里起步，不能写 {0} ——

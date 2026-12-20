@@ -1,6 +1,7 @@
 #include "svc/sched.h"
 
 #include "core/prim.h"
+#include "svc/console.h"
 #include "core/parse.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -127,8 +128,12 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         s->ready_r = -1;
         s->ready_reg = 0;
     }
+    if (s->console_held) { console_release(s); s->console_held = 0; }
 
-    const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+    /* 配了 console 就不接日志：输出去了终端，再落一份文件是两套重定向
+     * 抢同一个 fd。dinit 的文档也是这么定的（log-type 对 console 服务无效）。 */
+    const int om = (s->console_mode != CON_NONE) ? PRIM_OUT_NONE
+                 : (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
                  : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
                  : (s->out_mode == OUT_FILE)    ? PRIM_OUT_FILE
                  : PRIM_OUT_NONE;
@@ -157,6 +162,7 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     so.log_mode     = s->log_mode;
     so.log_uid      = s->log_uid;
     so.log_gid      = s->log_gid;
+    so.console_fd   = (s->console_mode != CON_NONE) ? console_fd() : -1;
 
     /* 就绪管道先建好再 fork：父进程要留着读端，所以不能交给 prim 去建
      * （它只会把读端当"输出管道"这一个语义来理解）。
@@ -236,6 +242,10 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
 
     s->pid    = p;
     s->pgid   = p;          /* setsid 保证它是组长 */
+    if (s->console_mode != CON_NONE) {
+        console_acquire(s);
+        s->console_held = 1;
+    }
     s->ever_up = 1;
     s->fail   = F_NONE;
     /* oneshot 的"启动完成"是"它退出了"。不给它一个期限，一个卡住的 oneshot
@@ -419,6 +429,9 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
     s->status = status;
     s->pid    = 0;
     s->start_deadline_ms = 0;      /* 退出了，启动过程结束（成功或失败） */
+    /* 进程没了就得把 console 交出去 —— 不交的话排队的服务永远等一个
+     * 已经死掉的持有者，而且没有任何事件会再来叫醒它们。 */
+    if (s->console_held) { console_release(s); s->console_held = 0; }
 
     /* scripted 在 STARTING 里退出 = 启动脚本结束，退出码决定成败。
      * 必须在下面的通用退出处理之前：那套代码假设"退出 = 服务结束"，

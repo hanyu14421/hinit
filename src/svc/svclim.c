@@ -12,11 +12,20 @@ static int rlim_value(const char *t, const char *key, const char *which,
                       long *out)
 {
     if (!strcmp(t, "unlimited")) { *out = -2; return 0; }
+    /* errno 必须先清：strtol 只在出错时设置它，不清的话读到的就是
+     * 上一次调用留下的值 —— 一个合法数字被上一个错误株连成 ERANGE。 */
+    errno = 0;
     char *e = NULL;
     const long x = strtol(t, &e, 10);
-    /* 这里不能只判 x < 0：strtol 读不出东西也返回 0，而 rlimit 0
-     * 是"一个字节都不许分配"，一个写错的配置会变成最严的那档。 */
-    if (!e || *e != '\0' || x < 0) {
+    /* 三种读歪，三种都得拒：
+     *   x < 0      —— 负数不是 rlimit，-1/-2 是我们自己的哨兵；
+     *   *e != 0    —— 尾巴上有垃圾（"100M" 不是 100 兆，是错）；
+     *   ERANGE     —— 溢出。strtol 溢出返回 LONG_MAX，而 LONG_MAX 是个
+     *                 正数，只判 x < 0 会把它当"有效的巨大上限"收下 ——
+     *                 用户想限住资源，结果拿到一个限不住的数。
+     * 也不能只判 e == t：strtol 读不出东西返回 0，而 rlimit 0 是
+     * "一个字节都不许分配"，一个写错的配置会变成最严的那档。 */
+    if (errno == ERANGE || !e || *e != '\0' || x < 0) {
         perr(err, errlen, fname, lineno, "%s 的 %s 非法 '%s'", key, which, t);
         return -EINVAL;
     }
@@ -37,7 +46,14 @@ int svc_parse_rlim(const char *v, const char *key, long rl[2],
     }
     memcpy(soft, v, slen);
     soft[slen] = '\0';
-    if (colon && colon[1]) hard = colon + 1;
+    /* "100:" 的尾巴是空的。不报错的话它会被当成"只写了 soft 的 100"，
+     * 也就是把一个人写漏的 hard 悄悄补成和 soft 一样 —— 配置读起来
+     * 像是设了上限，实际上那个上限是猜出来的。 */
+    if (colon && !colon[1]) {
+        perr(err, errlen, fname, lineno, "%s 的 ':' 后面没有值", key);
+        return -EINVAL;
+    }
+    if (colon) hard = colon + 1;
 
     long a2;
     if (rlim_value(soft, key, "soft", fname, lineno, err, errlen, &a2) < 0)

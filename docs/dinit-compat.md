@@ -267,8 +267,6 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 
 | 键 | 卡在哪 |
 |---|---|
-| console 整块：`runs-on-console` `starts-on-console` `shares-console` `starts-rwfs` `inittab-id` `inittab-line` | 缺这一块就当不了真机 init（getty 起不来），只能当服务管理器。工作量和上面两档不是一个量级：需要 console 仲裁（谁当前持有 vt）、信号转发、hangup 处理 |
-
 **不做，理由是代价大于收益**：
 
 | 键 | 为什么不做 |
@@ -293,6 +291,10 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `ready-notification` | 已实现，`pipefd:N` / `pipevar:NAME` 都支持。`process` 型在收到字节前停在 STARTING，`start-timeout` 从这一刻算；不配 `start-timeout` 就是一直等（dinit 口径，不偷偷给默认值） |
 | `rlimit-core/data/addrspace` `no-new-privs` `ioprio` | 已实现。`rlimit-*` 接受 `soft[:hard]` 和 `unlimited`；`ioprio` 四档 `none/idle/realtime:PRIO/best-effort:PRIO` |
 | `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现。`log-type = pipe` 明确报错（不静默降级） |
+| `runs-on-console` `starts-on-console` `shares-console` | 已实现，单例仲裁：系统只有一个 console，`runs`/`starts` 独占（有人占着就排队，不是失败），`shares` 既不挡人也不被挡；三种互斥，后写的赢。配了 console 就 `PRIM_OUT_NONE`（dinit 同样规定 `log-type` 对 console 服务无效）。**`/dev/console` 打不开时配置期直接报错**，不让服务在表里静静躺着 down |
+| `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
+| `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
+| `inittab-id` `inittab-line` | **明确报错**。这两个键唯一用途是把 getty 注册进 utmp；glibc 的 utmp 在 musl 下没有，静态构建还要拖 NSS。认了不写等于宣称做了没做的事，同 `log-type = pipe` |
 
 ## 时间口径已定
 

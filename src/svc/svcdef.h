@@ -49,6 +49,12 @@ typedef enum {
     READY_ENV,       /* pipevar:NAME */
 } ready_kind_t;
 
+/* console 三档。CON_NONE 是默认：服务不碰 console，输出照 out_mode 走。 */
+#define CON_NONE   0
+#define CON_RUNS   1
+#define CON_STARTS 2
+#define CON_SHARES 3
+
 #define HINIT_LOG_DIR  "/run/hinit"
 #define HINIT_LOG_PATH HINIT_LOG_DIR "/log"
 
@@ -166,6 +172,19 @@ typedef struct service {
     int         out_reg;
     char        out_buf[256];         /* 行缓冲：凑满一行才写，半行不落盘 */
     size_t      out_len;
+
+    /* console 三档，互斥（dinit：设了 shares 就清掉另外两个，反之亦然）。
+     *   CON_RUNS   独占，运行期一直持有
+     *   CON_STARTS 独占，只在启动期持有（仅 bgprocess / scripted）
+     *   CON_SHARES 给 I/O，但不独占、不排队
+     * 配了 console 的键，log-type 就作废 —— 输出去了 console，
+     * 再落一份日志文件是两套重定向抢同一个 fd，dinit 也是这个语义。 */
+    int         console_mode;
+    /* console 独占者拿到它的时刻。STARTS 用它来判定"启动结束了吗" ——
+     * 不能拿 cur == S_UP 判：scripted 的 UP 是脚本退出之后，那时早该放了；
+     * 而 bgprocess 的 UP 也在 exec 之后就成立。 */
+    int         console_held;
+    int         console_warned;   /* 排队日志只打一次 */
 
     /* run-in-cgroup：跑在指定的共享笼子里，不自己建。
      * 空串 = 没有（自动建一个服务名的笼子）。

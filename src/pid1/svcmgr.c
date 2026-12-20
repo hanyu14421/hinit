@@ -1,4 +1,5 @@
 #include "pid1/svcmgr.h"
+#include "svc/console.h"
 #include "svc/control.h"
 #include "core/prim.h"
 #include "svc/reload.h"
@@ -520,6 +521,10 @@ svcmgr_exit_t svcmgr_run(svcmgr_t *m)
      * 测试里不开：穷举用例会合法地走到那条路径上很多次。 */
     state_report(1);
     ctl_init();
+    /* console 在这里打开一次，之后所有服务共享同一个 fd（理由见 console.h）。
+     * 打不开不是致命错误：容器里没有 /dev/console 是常态，没有 console 键的
+     * 服务完全不受影响；配了 console 键的服务由 console_ready 拦住并留日志。 */
+    console_init();
 
     for (int i = 0; i < m->n; i++) {
         svc_prepare(&m->svcs[i]);

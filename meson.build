@@ -57,7 +57,7 @@ core_src = files(
   'src/core/parse.c',
   'src/core/cgroup.c',
   'src/core/state.c',
-  'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c',
+  'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c',
   'src/svc/sock.c',
   'src/svc/sched.c', 'src/svc/pilot.c',
   'src/svc/control.c',
@@ -114,7 +114,7 @@ test_assert = executable('test_assert',
 # 测试也挂 nss_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
 # 而不是只测了回落路径。两者行为必须一致，测试要在两条路上都成立。
 test_config = executable('test_config',
-  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
+  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
   include_directories: inc,
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
@@ -132,10 +132,17 @@ test_spawn = executable('test_spawn',
   include_directories: inc)
 test('spawn', test_spawn, suite: 'unit')
 
+test_console = executable('test_console',
+  'tests/test_console.c', 'src/svc/console.c', 'src/svc/svccon.c', 'src/svc/svcdef.c',
+  'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
+  'src/core/prim.c', 'src/core/parse.c', 'src/core/state.c',
+  include_directories: inc)
+test('console', test_console, suite: 'unit')
+
 test('state', test_state, suite: 'unit')
 
 test_sched = executable('test_sched',
-  'tests/test_sched.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
+  'tests/test_sched.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
   'src/svc/sched.c', 'src/svc/pilot.c', 'src/core/prim.c', 'src/core/state.c',
   'src/core/cgroup.c', 'src/core/parse.c',
   include_directories: inc)
@@ -143,7 +150,7 @@ test('sched', test_sched, suite: 'unit')
 test('config', test_config, suite: 'unit')
 
 test_syntax = executable('test_syntax',
-  'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
+  'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
   include_directories: inc,
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
