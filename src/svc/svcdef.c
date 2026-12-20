@@ -1,4 +1,5 @@
 #include "svc/svcdef.h"
+#include "core/parse.h"
 #include "svc/svclex.h"
 #include "core/prim.h"
 
@@ -56,15 +57,16 @@ static int lookup_user(const char *name, uid_t *uid, gid_t *gid)
             if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
 
         if (nf >= 4 && !strcmp(f[0], name)) {
-            *uid = (uid_t)strtoul(f[2], NULL, 10);
-            *gid = (gid_t)strtoul(f[3], NULL, 10);
+            unsigned long u = 0, g = 0;   /* 失败即报错：裸 strtoul 读不出东西给 0，0 是 root */
+            if (parse_uint(f[2], 0xfffffffeUL, &u) < 0 ||
+                parse_uint(f[3], 0xfffffffeUL, &g) < 0) return -EINVAL;
+            *uid = (uid_t)u; *gid = (gid_t)g;
             return 0;
         }
         p = next;
     }
     return -ENOENT;
 }
-
 static int lookup_group(const char *name, gid_t *gid)
 {
 #ifdef HINIT_USE_NSS
@@ -91,7 +93,9 @@ static int lookup_group(const char *name, gid_t *gid)
             if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
 
         if (nf >= 3 && !strcmp(f[0], name)) {
-            *gid = (gid_t)strtoul(f[2], NULL, 10);
+            unsigned long g = 0;   /* 解析失败必须报错，0 是 root 组 */
+            if (parse_uint(f[2], 0xfffffffeUL, &g) < 0) return -EINVAL;
+            *gid = (gid_t)g;
             return 0;
         }
         p = next;
@@ -105,13 +109,10 @@ static int svc_lookup_id(const char *v, int is_uid, uid_t *uid, gid_t *gid)
 {
     if (!v || !*v) return -EINVAL;
 
-    char *end = NULL;
-    const unsigned long n = strtoul(v, &end, 10);
-    if (end != v && *end == '\0') {
+    unsigned long n = 0;
+    if (parse_uint(v, 0xfffffffeUL, &n) == 0) {
         if (is_uid) *uid = (uid_t)n; else *gid = (gid_t)n;
-        if (!is_uid) return 0;
-        /* 数字 uid 拿不到主组，交给调用方决定（socket-gid 没写就保持 -1） */
-        return 0;
+        return 0;   /* 数字 uid 拿不到主组，交给调用方决定（socket-gid 缺省 -1） */
     }
     if (is_uid) {
         uid_t u = 0; gid_t g = (gid_t)-1;

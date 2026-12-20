@@ -1,6 +1,7 @@
 #include "svc/sched.h"
 
 #include "core/prim.h"
+#include "core/parse.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -262,12 +263,17 @@ static int pilot_read_pidfile(service_t *s)
     if (!s->pid_file) return -ENOENT;
 
     char buf[32];
-    const int n = prim_read_file(s->pid_file, buf, sizeof buf);
+    int n = prim_read_file(s->pid_file, buf, sizeof buf);
     if (n <= 0) return -ENOENT;
 
-    char *end = NULL;
-    const long p = strtol(buf, &end, 10);
-    if (end == buf || p <= 0 || p > 0x7fffffffL) return -EINVAL;
+    /* pid 文件几乎都带一个换行；先去掉尾部空白，再按"整串纯数字"解析。
+     * "12abc" 这种半截数字不能被当成 12 —— 那会指向另一个进程。 */
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        buf[--n] = '\0';
+
+    unsigned long p = 0;
+    if (parse_uint(buf, 0x7fffffffUL, &p) < 0 || p == 0) return -EINVAL;
 
     if (kill((pid_t)p, 0) < 0) return -ESRCH;
     s->daemon_pid = (pid_t)p;

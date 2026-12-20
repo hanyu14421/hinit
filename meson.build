@@ -54,6 +54,7 @@ inc = include_directories('src')
 
 core_src = files(
   'src/core/prim.c',
+  'src/core/parse.c',
   'src/core/cgroup.c',
   'src/core/state.c',
   'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/reload.c',
@@ -62,7 +63,6 @@ core_src = files(
   'src/svc/control.c',
   'src/pid1/svcmgr.c',
   'src/pid1/init.c',
-  'src/pid1/procparse.c',
   'src/pid1/user.c',
 )
 
@@ -114,7 +114,7 @@ test_assert = executable('test_assert',
 # 测试也挂 nss_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
 # 而不是只测了回落路径。两者行为必须一致，测试要在两条路上都成立。
 test_config = executable('test_config',
-  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c',
+  'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
   include_directories: inc,
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
@@ -131,13 +131,13 @@ test('state', test_state, suite: 'unit')
 test_sched = executable('test_sched',
   'tests/test_sched.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
   'src/svc/sched.c', 'src/svc/pilot.c', 'src/core/prim.c', 'src/core/state.c',
-  'src/core/cgroup.c',
+  'src/core/cgroup.c', 'src/core/parse.c',
   include_directories: inc)
 test('sched', test_sched, suite: 'unit')
 test('config', test_config, suite: 'unit')
 
 test_syntax = executable('test_syntax',
-  'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c',
+  'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
   include_directories: inc,
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
@@ -154,11 +154,11 @@ test('control', test_control, suite: 'unit')
 test('assert', test_assert, suite: 'unit')
 
 # 安全判据的解析单测：畸形输入只能靠穷举打，环境碰不到。
-test_procparse = executable('test_procparse',
-  'tests/test_procparse.c', 'src/pid1/procparse.c',
+test_parse = executable('test_parse',
+  'tests/test_parse.c', 'src/core/parse.c',
   include_directories: inc,
   override_options: ['b_ndebug=true'])
-test('procparse', test_procparse, suite: 'unit')
+test('parse', test_parse, suite: 'unit')
 
 # ---- 集成：走真的 svcmgr_run()，单测 control.c 抓不到全局状态 ----
 py3 = find_program('python3', required: false)

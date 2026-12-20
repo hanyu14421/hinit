@@ -1,4 +1,5 @@
 #include "core/cgroup.h"
+#include "core/parse.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,9 +96,8 @@ int cgroup_kill_all(const char *path)
             char *nl = memchr(p, '\n', (size_t)(end - p));
             if (!nl) break;
             *nl = '\0';
-            char *e = NULL;
-            long v = strtol(p, &e, 10);
-            if (e != p && v > 0 && v <= 0x7fffffffL) {
+            unsigned long v = 0;
+            if (parse_uint(p, 0x7fffffffUL, &v) == 0 && v > 0) {
                 if (kill((pid_t)v, SIGKILL) == 0) sent++;
             }
             p = nl + 1;

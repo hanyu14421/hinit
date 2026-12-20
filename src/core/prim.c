@@ -1,4 +1,5 @@
 #include "core/prim.h"
+#include "core/parse.h"
 #include <grp.h>
 #include <limits.h>
 #include <sys/resource.h>
@@ -54,10 +55,15 @@ static int fill_groups_local(const char *user, gid_t base)
                     m = c ? c + 1 : NULL;
                 }
                 if (hit) {
-                    const gid_t g = (gid_t)strtoul(f[2], NULL, 10);
-                    int dup = 0;
-                    for (int i = 0; i < n; i++) if (list[i] == g) dup = 1;
-                    if (!dup && n < MAXG) list[n++] = g;
+                    /* 解析不出来就跳过这一行，绝不当成 0 —— 0 是 root 组，
+                     * 一行坏掉的 /etc/group 会把服务塞进 root 组。 */
+                    unsigned long gv = 0;
+                    if (parse_uint(f[2], 0xfffffffeUL, &gv) == 0) {
+                        const gid_t g = (gid_t)gv;
+                        int dup = 0;
+                        for (int i = 0; i < n; i++) if (list[i] == g) dup = 1;
+                        if (!dup && n < MAXG) list[n++] = g;
+                    }
                 }
             }
             p = next;

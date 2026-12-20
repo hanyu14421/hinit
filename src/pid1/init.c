@@ -1,5 +1,5 @@
 #include "pid1/init.h"
-#include "pid1/procparse.h"
+#include "core/parse.h"
 #include "core/prim.h"
 #include "svc/svcdef.h"
 #include "pid1/svcmgr.h"
@@ -115,7 +115,7 @@ int proc_is_trustworthy(void)
      *
      * 3) 自洽：/proc/self 指向自己的 pid，/proc/self/status 的 Pid 也等于它。
      *    这一条只能排除半成品 —— 伪造的文件当然能自己写对 Pid，它证明不了
-     *    任何事。解析走 proc_parse_pid_line()，格式异常一律当不可信：把
+     *    任何事。解析走 parse_pid_field()，格式异常一律当不可信：把
      *    "TracerPid: abc" 读成 0 就是放行，那是 fail-open。
      *
      * 仍然承认边界：没有 tracer 的前提下，一个宿主的真 procfs 被 bind 到
@@ -130,7 +130,7 @@ int proc_is_trustworthy(void)
     long tracer = -1;
     int seen = 0;   /* 0 没找到，1 解析成功，2 找到但格式不对 */
     while (fgets(line, sizeof line, sf)) {
-        const int r = proc_parse_pid_line(line, "TracerPid", &tracer);
+        const int r = parse_pid_field(line, "TracerPid", &tracer);
         if (r == 0) { seen = 1; break; }
         if (r == -EINVAL) { seen = 2; break; }
     }
@@ -188,7 +188,7 @@ int proc_is_trustworthy(void)
     int ok = 0;
     long pid = -1;
     while (fgets(line, sizeof line, f)) {
-        const int r = proc_parse_pid_line(line, "Pid", &pid);
+        const int r = parse_pid_field(line, "Pid", &pid);
         if (r == 0) { ok = (pid == (long)getpid()); break; }
         if (r == -EINVAL) { ok = 0; break; }   /* 格式异常同样不放行 */
     }
