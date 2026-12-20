@@ -122,6 +122,20 @@ static int prep_deps_live(const service_t *svcs, int n, const service_t *s)
  * 只有启动超时才记：管理性停止（人为 stop、依赖没了）不是失败，不该消耗
  * 重启预算 —— 这也是 reason 存在的意义，光看 desired 分不出两者。
  */
+/* 把信号发给"这个服务的全部进程"，不是只发主 pid。
+ *
+ * dinit 的启动超时是 "send SIGINT to the service's process group"。只发主 pid 的话，
+ * `sh -c 'worker & wait'` 这种常见写法里 worker 收不到，它会一直跑到 stop-timeout
+ * 才被 SIGKILL —— 这个服务等于从来没有过"收手的机会"，只是把 SIGKILL 推迟了几秒。
+ *
+ * 子进程在 prim_spawn 里 setsid，pgid == pid，所以 -pgid 不会打到 init 自己。
+ * 组不在了（ESRCH）才退回去打单个 pid：主进程可能已经脱离这个组。 */
+static void signal_service(service_t *s, int sig)
+{
+    if (s->pgid > 0 && kill(-s->pgid, sig) == 0) return;
+    if (s->pid > 0) (void)prim_kill(s->pid, sig);
+}
+
 static void stop_settled(service_t *s, uint64_t now)
 {
     if (s->stop_cause != SC_START_TIMEOUT) return;
@@ -246,7 +260,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                     s->fail       = F_TIMEOUT;
                     s->stop_cause = SC_START_TIMEOUT;
                     s->stop_deadline_ms = now + s->stop_timeout_ms;
-                    if (s->pid > 0) (void)prim_kill(s->pid, SIGINT);
+                    signal_service(s, SIGINT);
                     (void)state_go(&s->cur, W_START_EXPIRED);
                     svc_log(s, "start script timeout -> SIGINT, %llu ms to leave",
                             (unsigned long long)s->stop_timeout_ms);
@@ -297,7 +311,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                     s->fail       = F_TIMEOUT;
                     s->stop_cause = SC_START_TIMEOUT;
                     s->stop_deadline_ms = now + s->stop_timeout_ms;
-                    if (s->pid > 0) (void)prim_kill(s->pid, SIGINT);
+                    signal_service(s, SIGINT);
                     (void)state_go(&s->cur, W_START_EXPIRED);
                     svc_log(s, "start timeout -> SIGINT, %llu ms to leave",
                             (unsigned long long)s->stop_timeout_ms);

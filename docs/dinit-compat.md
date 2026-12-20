@@ -223,6 +223,25 @@ debug 构建直接 abort；release 构建里 `(void)` 吞掉返回值、`start_d
 已经清零 —— 服务永久卡在 starting，不再有任何事件能推动它。现在两个起点都在表里，
 终点统一是 `S_STOPPING`。
 
+**SIGINT 发给整个进程组，不是只发主 pid。** dinit 的原话是 "send SIGINT to the
+service's process group"。第一版写成 `prim_kill(s->pid, SIGINT)`（只发一个 pid），
+`sh -c 'worker & wait'` 这种写法里 worker 收不到，它会一直跑到 stop-timeout 才被
+SIGKILL —— 等于把 SIGKILL 推迟了几秒，这个服务从来没有过"收手的机会"。
+
+现在 `signal_service()` 先 `kill(-pgid, SIGINT)`，组不在了才退回打单个 pid。
+子进程在 `prim_spawn` 里 `setsid`，`pgid == pid`，所以 `-pgid` 打不到 init 自己。
+
+对照（主进程忽略 INT、子进程响应 INT）：
+
+| 信号目标 | 1.2 秒后组内 |
+|---|---|
+| 只发主 pid | `python3 Ss` + `sleep S`（子进程还活着） |
+| 发整个组 | `python3 Ss` + `sleep <defunct>`（子进程已死） |
+
+附带一个反直觉的坑：用 `sh -c 'sleep 300 & wait'` 测这条是测不出来的 —— POSIX sh
+在非交互模式下让**后台作业默认忽略 SIGINT**，单播和组播的结果一模一样。测试
+必须自己构造"主进程忽略、子进程响应"的组合。
+
 实测（`restart-limit-count = 1`、窗口 10 秒）：
 
 | 场景 | 结果 |
