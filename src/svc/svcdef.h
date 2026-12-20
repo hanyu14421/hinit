@@ -112,6 +112,7 @@ typedef enum {
     SC_REQUEST,       /* 有人要求停止 */
     SC_ESCALATED,     /* 宽限期到，SIGKILL */
     SC_DEPFAIL,       /* 硬依赖没了，被连带停掉 */
+    SC_START_TIMEOUT, /* 启动超时：发 SIGINT 让它收手，停完再决定重不重试 */
 } stop_cause_t;
 
 /*

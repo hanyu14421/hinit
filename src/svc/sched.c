@@ -113,6 +113,32 @@ static int prep_deps_live(const service_t *svcs, int n, const service_t *s)
     return 0;
 }
 
+/* 停止落定那一刻结算重启策略。
+ *
+ * 为什么只在这里做：STOPPING → DOWN 的出口有六处（收尸、主进程没了、笼子空了、
+ * 关机、整组空了……），逐个加记账等于等下一次"改了五个漏了第六个"——上一批
+ * 重启窗口就栽在这个形状上。这里用"上一轮是什么态"做边缘检测，一处覆盖全部。
+ *
+ * 只有启动超时才记：管理性停止（人为 stop、依赖没了）不是失败，不该消耗
+ * 重启预算 —— 这也是 reason 存在的意义，光看 desired 分不出两者。
+ */
+static void stop_settled(service_t *s, uint64_t now)
+{
+    if (s->stop_cause != SC_START_TIMEOUT) return;
+    s->stop_cause = SC_NONE;            /* 结算过就不再算第二次 */
+
+    s->restarts++;
+    if (s->restart == RS_NEVER || pilot_restart_over_limit(s, now)) {
+        s->settled = 1;
+        svc_log(s, "start timeout, giving up");
+        return;
+    }
+    /* 退避沿用同一条曲线：超时和崩溃都是"这一次没起来"，没理由区别对待。 */
+    s->next_ms = now + pilot_backoff_ms(s);
+    svc_log(s, "start timeout -> retry in %llu ms",
+            (unsigned long long)(s->next_ms - now));
+}
+
 void reconcile(service_t *svcs, int n, uint64_t now)
 {
     /* 有依赖时一轮不够：A 在本轮刚起来，B 要等下一轮才看得到它 UP。
@@ -123,9 +149,17 @@ void reconcile(service_t *svcs, int n, uint64_t now)
 
         for (int i = 0; i < n; i++) {
             service_t *s = &svcs[i];
-
             switch (s->cur) {
             case S_DOWN:
+                /* 结算"上一次停"如果是启动超时导致的。
+                 *
+                 * 不能用"上一轮是 STOPPING、这一轮是 DOWN"来判断：STOPPING → DOWN
+                 * 有一半出口在 SIGCHLD 路径里（pilot_on_exit），根本不经过 reconcile
+                 * 的这个 switch，边缘检测会漏掉它们。stop_cause 是持久标记，落 DOWN
+                 * 之后还在，所以在这里按它结算，六个出口一处不漏。 */
+                if (s->stop_cause == SC_START_TIMEOUT)
+                    stop_settled(s, now);
+
                 if (s->desired != D_UP || s->settled || now < s->next_ms)
                     break;
 
@@ -197,22 +231,25 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  * 所以和 oneshot 一样需要一条"不会来也要来"的期限。 */
                 if (s->type == ST_SCRIPTED && s->start_deadline_ms &&
                     now >= s->start_deadline_ms) {
-                    if (s->pid > 0) (void)prim_kill(s->pid, SIGKILL);
-                    s->pid = 0;
+                    /* dinit 的行为：启动超时不是"判失败"，是"发 SIGINT 让它收手"，
+                     * 然后进 stopping 受 stop-timeout 约束，停完再按 restart 策略
+                     * 决定重不重试。直接 SIGKILL 等于不给启动脚本任何反应时间。
+                     *
+                     * 顺手修掉一条死路：原来这里从 S_STARTING 出发调
+                     * W_START_EXPIRED，而表里只有 S_UP 那一条边 —— debug 构建直接
+                     * 断言 abort（PID 1 死），release 构建静默不推进，服务永久卡在
+                     * starting。现在两个起点都在表里。
+                     *
+                     * 重试与放弃不在这里做，交给 stop_settled()：它只在
+                     * "STOPPING 落 DOWN"那一刻跑一次，五个停止出口共用。 */
                     s->start_deadline_ms = 0;
-                    s->fail = F_TIMEOUT;
-                    s->restarts++;
-                    const int give_up = (s->restart == RS_NEVER) ||
-                                        pilot_restart_over_limit(s, now);
-                    if (give_up) {
-                        (void)state_go(&s->cur, W_GAVE_UP);
-                        s->settled = 1;
-                        svc_log(s, "start script timeout, giving up");
-                    } else {
-                        s->next_ms = now + pilot_backoff_ms(s);
-                        (void)state_go(&s->cur, W_START_EXPIRED);
-                        svc_log(s, "start script timeout -> retry");
-                    }
+                    s->fail       = F_TIMEOUT;
+                    s->stop_cause = SC_START_TIMEOUT;
+                    s->stop_deadline_ms = now + s->stop_timeout_ms;
+                    if (s->pid > 0) (void)prim_kill(s->pid, SIGINT);
+                    (void)state_go(&s->cur, W_START_EXPIRED);
+                    svc_log(s, "start script timeout -> SIGINT, %llu ms to leave",
+                            (unsigned long long)s->stop_timeout_ms);
                     moved++;
                 }
                 break;
@@ -252,25 +289,18 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  * 只表示"启动还没完成"。超时就是启动失败。 */
                 if (s->type == ST_ONESHOT && s->start_deadline_ms &&
                     now >= s->start_deadline_ms) {
-                    if (s->pid > 0) (void)prim_kill(s->pid, SIGKILL);
-                    s->pid = 0;          /* 迟到的 SIGCHLD 找不到它，丢弃即可 */
+                    /* 和 scripted 同一条路：SIGINT → STOPPING → 受 stop-timeout
+                     * 约束 → 落 DOWN 时由 stop_settled() 结算重试或放弃。
+                     * 不在这里 restarts++ / 排 next_ms：那样等于在"停"这一侧
+                     * 做"起"的决策，而 stop 有五个出口，改一处漏四处。 */
                     s->start_deadline_ms = 0;
-                    s->fail   = F_TIMEOUT;
-                    s->restarts++;
-                    /* 和 exec 失败同一条规矩：重启策略必须管住超时。
-                     * 只管 exec 失败的话，restart=never 的 oneshot 超时后会无限重试，
-                     * 一个"永不重启"的配置被无声改成"一直重启"。 */
-                    const int give_up = (s->restart == RS_NEVER) ||
-                                        pilot_restart_over_limit(s, now);
-                    if (give_up) {
-                        (void)state_go(&s->cur, W_GAVE_UP);
-                        s->settled = 1;
-                        svc_log(s, "start timeout, giving up");
-                    } else {
-                        s->next_ms = now + pilot_backoff_ms(s);
-                        (void)state_go(&s->cur, W_START_EXPIRED);
-                        svc_log(s, "start timeout -> retry");
-                    }
+                    s->fail       = F_TIMEOUT;
+                    s->stop_cause = SC_START_TIMEOUT;
+                    s->stop_deadline_ms = now + s->stop_timeout_ms;
+                    if (s->pid > 0) (void)prim_kill(s->pid, SIGINT);
+                    (void)state_go(&s->cur, W_START_EXPIRED);
+                    svc_log(s, "start timeout -> SIGINT, %llu ms to leave",
+                            (unsigned long long)s->stop_timeout_ms);
                     moved++;
                     break;
                 }

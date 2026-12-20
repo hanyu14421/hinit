@@ -177,29 +177,60 @@ hinit 原来的做法"安全优先"（避免留在 root 的附加组里）没错
 NSS 路径下 `initgroups` 失败时退回"只有主组"（`setgroups(1, &gid)`），不报错：
 少给组服务会自己跑不起来，比 init 直接拒绝启动要好。
 
-### C2. `start-timeout` 超时之后做什么 —— 未做
+### C2. `start-timeout` 超时之后做什么 —— 已修
 
 ```
 dinit:  向进程组发 SIGINT，进 stopping 状态，再受 stop-timeout 约束
-hinit:  直接判 S_FAILED
+hinit:  修前直接 SIGKILL 并判 S_FAILED
 ```
 
 dinit 的路径给了服务一个"启动太慢，收手吧"的机会；hinit 直接宣布失败，
-服务进程还在跑，要靠后续 stop 兜。
+进程还在跑，要靠后续 stop 兜。
 
-没做的理由，写细一点，免得下次又把它当成一条边的事：
+**已修**：超时只做三件事 —— 发 SIGINT、进 `S_STOPPING`、起 stop-timeout。
+重试还是放弃不在这里决定。
 
-改边本身不难（`X(W_START_EXPIRED, S_UP, S_FAILED)` → `S_STOPPING`），难的是
-**停完之后怎么办**。现在超时路径自带重试语义：`restarts++`、按 `pilot_backoff_ms()`
-排 `next_ms`、`restart == RS_NEVER` 或到上限就 `W_GAVE_UP` 落 DOWN。改成先
-STOPPING 之后，落 DOWN 时 `desired` 还是 UP，reconcile 下一轮立刻重拉 ——
-退避没了，`restart = never` 的 oneshot 超时后会被无限重拉，正是"永不重启"被
-悄悄改成"一直重启"的那个坑。
+决策放在哪，是这条的正题。dinit 用 `will_restart` 标志位，那是 job 模型的产物
+（stop job 结束时要知道"完了之后干嘛"）。hinit 没有 job，所以按 reconcile 的
+规矩来：**是 reconcile 的返回值，不是状态**。
 
-所以要么在 S_STOPPING 里记住"这次停是因为启动超时"，落 DOWN 后按退避重试或
-放弃；要么把重试决策挪到 reconcile 层。两条都是新机制，不是修 bug，得单独
-设计。dinit 那边是 `service_record::stopping` 里带着 `will_restart` 的标志位，
-跟我们 5 态 + 2 值 desired 的模型不是一回事。
+- 进 `S_STOPPING` 时把 `stop_cause` 写成 `SC_START_TIMEOUT`（"为什么停"是事实，
+  放 (态, 理由) 里名正言顺）
+- `case S_DOWN:` 开头看到这个 cause 就结算一次：`restarts++`，按
+  `restart == RS_NEVER` 或窗口判据决定 `settled = 1`（放弃）还是
+  `next_ms = now + backoff`（退避重试）
+- 下一轮 reconcile 看到 `desired == UP && !settled && now >= next_ms` 就拉起 ——
+  这条判据本来就有，不需要新字段
+
+**为什么不用"上一轮是 STOPPING、这一轮是 DOWN"做边缘检测**：第一版是这么写的，
+实测发现 `STOPPING → DOWN` 有一半出口在 SIGCHLD 路径里（`pilot_on_exit`），
+根本不经过 reconcile 的 switch，边缘检测全漏。`stop_cause` 是持久标记，落 DOWN
+之后还在，按它结算一处覆盖六个出口。
+
+管理性停止（人为 stop、硬依赖没了）不记账 —— 这也是 `stop_cause` 存在的意义，
+光看 `desired` 分不出"管理员停的"和"自己崩的"。
+
+**同一条路上还修掉一个会让 PID 1 直接死的 bug**：`sched.c` 的 scripted 分支
+原来从 `S_STARTING` 出发调 `W_START_EXPIRED`，而状态表里只有 `S_UP →` 那一条边。
+
+```
+[s] starting ... start script running
+hinit: 非法转换 starting --start-expired--> ?（表里没有这条边）
+hinit: state.c:158: state_go: Assertion failed.
+```
+
+debug 构建直接 abort；release 构建里 `(void)` 吞掉返回值、`start_deadline_ms`
+已经清零 —— 服务永久卡在 starting，不再有任何事件能推动它。现在两个起点都在表里，
+终点统一是 `S_STOPPING`。
+
+实测（`restart-limit-count = 1`、窗口 10 秒）：
+
+| 场景 | 结果 |
+|---|---|
+| oneshot + `sleep 30`，start-timeout 1 秒 | SIGINT → 立刻退 → down → retry in 200ms |
+| oneshot + `trap "" INT`，stop-timeout 1 秒 | SIGINT 被忽略 → `stop timeout -> SIGKILL` → giving up（restart=never） |
+| scripted + `sleep 30`，start-timeout 1 秒 | 不再 abort，走同一条路，第 2 次 giving up |
+| scripted + `/bin/true` | 正常 `start script ok -> up` |
 
 ### C3. hinit 没有的键（按是否计划做区分）
 

@@ -54,8 +54,9 @@ static void test_edges(void)
     GO(S_STOPPING, W_EXITED, S_SAME);     /* 停止中的退出走 W_STOPPED */
 
     /* ---- oneshot 启动超时：跑着的时候是 UP，但那个 UP 是"没起完" ---- */
-    GO(S_UP,       W_START_EXPIRED, S_FAILED);
-    GO(S_STARTING, W_START_EXPIRED, S_SAME);
+    /* 启动超时先收手（SIGINT）再落 DOWN，不是直接判失败 */
+    GO(S_UP,       W_START_EXPIRED, S_STOPPING);
+    GO(S_STARTING, W_START_EXPIRED, S_STOPPING);
     GO(S_DOWN,     W_START_EXPIRED, S_SAME);
     GO(S_STOPPING, W_START_EXPIRED, S_SAME);
     GO(S_FAILED,   W_START_EXPIRED, S_SAME);
@@ -202,7 +203,8 @@ static void test_exhaustive(void)
         { S_STOPPING, W_STOPPED,       S_DOWN },
         { S_STOPPING, W_STOP_EXPIRED,  S_STOPPING },
 
-        { S_UP,       W_START_EXPIRED, S_FAILED },
+        { S_UP,       W_START_EXPIRED, S_STOPPING },
+        { S_STARTING, W_START_EXPIRED, S_STOPPING },
 
         { S_STARTING, W_GAVE_UP,       S_DOWN },
         { S_UP,       W_GAVE_UP,       S_DOWN },

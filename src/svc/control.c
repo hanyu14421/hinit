@@ -162,6 +162,7 @@ static const char *cause_name(stop_cause_t c)
     case SC_REQUEST:   return "request";
     case SC_ESCALATED: return "escalated";
     case SC_DEPFAIL:   return "depfail";
+    case SC_START_TIMEOUT: return "timeout";
     }
     return "?";
 }

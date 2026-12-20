@@ -33,7 +33,8 @@
     X(W_START,         S_STOPPING, S_STOPPING)   /* 停完要起：状态不动，意图记在 desired */ \
     X(W_STOPPED,       S_STOPPING, S_DOWN)                           \
     X(W_STOP_EXPIRED,  S_STOPPING, S_STOPPING)   /* 留在原地补 SIGKILL */ \
-    X(W_START_EXPIRED, S_UP,       S_FAILED)     /* oneshot 跑着=启动没完成 */ \
+    X(W_START_EXPIRED, S_UP,       S_STOPPING)   /* oneshot 跑着=启动没完成：先 SIGINT 收手 */ \
+    X(W_START_EXPIRED, S_STARTING, S_STOPPING)   /* scripted 启动脚本超时：同一条路 */ \
     X(W_GAVE_UP,       S_STARTING, S_DOWN)                           \
     X(W_GAVE_UP,       S_UP,       S_DOWN)                           \
     X(W_DEPS_LOST,     S_DOWN,     S_DOWN)       /* 只记原因，不改态 */ \
