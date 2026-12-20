@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <stdio.h>
 #include <unistd.h>
 
 /* 入口只有一件事：判断"我是不是 PID 1"。
@@ -33,6 +34,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--container"))
         return container_main();
 
+    /* proot 不伪造 getpid()，所以正常情况走不到这个组合。真走到了，说明
+     * 有人在外面又套了一层，那 /proc 和 namespace 都不值得信，宁可不干。 */
+    if (getpid() == 1 && in_proot()) {
+        fprintf(stderr, "[hinit] fatal: 被 proot 模拟时 getpid()==1 不可信，拒绝当 PID 1\n");
+        return 1;
+    }
     if (getpid() == 1)
         return init_main();
 

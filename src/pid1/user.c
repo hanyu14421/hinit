@@ -97,11 +97,19 @@ static int run_without_pid1(int as_container)
                 strerror(errno));
 
     /* cgroup：只有"自己所在的 cgroup"可写才算数。
-     * 读 /proc/self/cgroup 拿路径，rebase 到 /sys/fs/cgroup 下面。 */
+     * 读 /proc/self/cgroup 拿路径，rebase 到 /sys/fs/cgroup 下面。
+     *
+     * proot 下整段跳过：它伪造 /proc，/proc/self/cgroup 里写的是宿主的
+     * 路径，照着去设限额，限制的是宿主上那群进程。 */
     static char cgbase[512];
+    const int proot = in_proot();
     fprintf(stderr, "[hinit] run-as 后端: %s\n", svc_id_backend());
+    if (proot)
+        fprintf(stderr, "[hinit] 检测到 proot（纯 ptrace 模拟，无 pid namespace）："
+                        "cgroup 与 /proc 都不可信，全程禁用 cgroup\n");
 
-    if (!getenv("HINIT_NO_CGROUP") && cgroup_base_from_self(cgbase, sizeof cgbase) == 0) {
+    if (!proot && !getenv("HINIT_NO_CGROUP")
+        && cgroup_base_from_self(cgbase, sizeof cgbase) == 0) {
         if (cgroup_set_base(cgbase) == 0)
             fprintf(stderr, "[hinit] cgroup 根: %s\n", cgbase);
     } else {

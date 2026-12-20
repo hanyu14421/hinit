@@ -476,12 +476,35 @@ jobs:
       - name: Control plane integration
         run: python3 tests/integration/control.py build/hinit build/hinitctl 2>&1 | tee integration.log
 
+      # proot 是纯 ptrace 模拟：没有 pid namespace，没有 1 号进程，/proc 是
+      # 它伪造的。判据是 TracerPid != 0 且 tracer 的 comm 以 proot 开头
+      # （systemd detect_container() 用的也是这条）。这里不设 HINIT_NO_CGROUP，
+      # 就是为了证明"认出 proot 之后 cgroup 会被自己关掉"，而不是靠外部变量。
+      - name: proot 里必须认出来（无 pid namespace，/proc 不可信）
+        run: |
+          sudo apt-get install -y --no-install-recommends proot
+          rm -rf /tmp/pcfg && mkdir -p /tmp/pcfg
+          printf 'type = process\nrestart = never\ncommand = /bin/sleep 30\n' > /tmp/pcfg/x.conf
+          set +e
+          HINIT_DIR=/tmp/pcfg HINIT_CTL_PATH=/tmp/pcfg/h.sock \
+          HINIT_LOG_DIR=/tmp/pcfg/log \
+            timeout 6 proot -b /proc -b /dev -b /sys ./build/hinit --container \
+            > /tmp/proot.log 2>&1
+          set -e
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/proot.log
+          grep "检测到 proot" /tmp/proot.log > /dev/null \
+            || { echo "::error::proot 里没认出来 —— in_proot() 的 TracerPid 判据没生效"; exit 1; }
+          grep "cgroup 与 /proc 都不可信" /tmp/proot.log > /dev/null \
+            || { echo "::error::认出 proot 了但没禁用 cgroup —— 会照着伪造的 /proc/self/cgroup 去限制宿主"; exit 1; }
+
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: integration-log
-          path: integration.log
+          path: |
+            integration.log
+            /tmp/proot.log
           if-no-files-found: ignore
 
 

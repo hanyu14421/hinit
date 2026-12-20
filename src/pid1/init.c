@@ -44,6 +44,39 @@ static int in_child_pidns(void)
     return (unsigned long)st.st_ino != 0xEFFFFFFCUL ? 1 : 0;
 }
 
+/*
+ * proot 是纯 ptrace 模拟：没有 pid namespace，没有 1 号进程，/proc 是它
+ * 自己伪造的。它跟 chroot 不是一回事 —— 纯 chroot 至少 /proc 是真的（如果
+ * 挂了），proot 连 /proc/self/cgroup 都可能是宿主的值。照着那个值去设
+ * cgroup 限制，打中的是宿主的 cgroup。
+ *
+ * 判据用 systemd detect_container() 里的那条：TracerPid 非 0，且 tracer 的
+ * comm 以 "proot" 开头。proot 不用 pid namespace，所以只要"当前这个调用"
+ * 被它 trace 就是它，不用担心认错。
+ */
+int in_proot(void)
+{
+    FILE *f = fopen("/proc/self/status", "re");
+    if (!f) return 0;
+    char line[256];
+    long tpid = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "TracerPid:", 10) != 0) continue;
+        tpid = strtol(line + 10, NULL, 10);
+        break;
+    }
+    fclose(f);
+    if (tpid <= 0) return 0;
+
+    char path[64], comm[64] = "";
+    snprintf(path, sizeof path, "/proc/%ld/comm", tpid);
+    FILE *g = fopen(path, "re");
+    if (!g) return 0;
+    if (!fgets(comm, sizeof comm, g)) comm[0] = '\0';
+    fclose(g);
+    return strncmp(comm, "proot", 5) == 0;
+}
+
 static int count_procs(void)
 {
     DIR *d = opendir("/proc");
@@ -111,8 +144,12 @@ NORETURN static void boot_late(int cmd)
      * 才做得。
      *
      * child_reaper 的唯一可靠判据就是 getpid() == 1 —— 在自己的 pid
-     * namespace 里，1 号必然是 child_reaper。chroot 没有 pid namespace，
-     * 里面根本没有 1 号；unshare -p 之后 fork 出来的普通进程也不是。
+     * namespace 里，1 号必然是 child_reaper。
+     *
+     * 注意 chroot 本身不是判据：纯 chroot 没有 pid namespace，里面不存在
+     * 1 号；但 chroot + unshare -p -f 就有，那里 hinit 可以正经当 PID 1。
+     * proot 则永远没有 1 号（纯 ptrace 模拟）。这三者只能靠 getpid() 区分，
+     * 靠"是不是 chroot"永远分不对。
      * 这种身份下：
      *   prim_kill(-1, ...)   在宿主 namespace 里是杀掉宿主所有进程
      *   prim_umount_all()    卸的是宿主的挂载
