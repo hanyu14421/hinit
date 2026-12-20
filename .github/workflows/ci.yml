@@ -672,8 +672,18 @@ jobs:
       - name: Install Droidspaces
         run: |
           set -eu
-          url="https://github.com/ravindu644/Droidspaces-OSS/releases/download/v7.6.0/droidspaces-v7.6.0-863eed3c.tar.gz"
-          curl -fsSL -o ds.tar.gz "$url"
+          # 不走 releases/download：那条路径在 runner 上是 curl -f 静默失败
+          # （同一个 URL 本地是 200），而且 -f 会把状态码一起吃掉。改走 API
+          # 拿 asset 的 api url，再带 Accept: octet-stream 跟随 302 到存储，
+          # 并把 http 状态码打出来 —— 下次再红能直接看见是几。
+          api="https://api.github.com/repos/ravindu644/Droidspaces-OSS/releases/tags/v7.6.0"
+          py='import json,sys;a=[x for x in json.load(sys.stdin)["assets"] if x["name"].endswith(".tar.gz")];print(a[0]["url"])'
+          aurl=$(curl -fsSL "$api" | python3 -c "$py")
+          echo "asset: $aurl"
+          code=$(curl -sSL --retry 5 --retry-all-errors -H 'Accept: application/octet-stream' \
+            -o ds.tar.gz -w '%{http_code}' "$aurl" || echo 000)
+          echo "download: http=$code size=$(wc -c < ds.tar.gz 2>/dev/null || echo 0)"
+          test "$code" = "200" || { echo "::error::下载失败 http=$code"; exit 1; }
           tar -xzf ds.tar.gz
           bin="$(find . -maxdepth 2 -path '*x86_64/droidspaces' -type f | head -1)"
           test -n "$bin"
