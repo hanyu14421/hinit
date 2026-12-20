@@ -366,7 +366,7 @@ jobs:
       # 加载 initramfs，init 再跑一遍。于是能验的不只是"调了 reboot"，
       # 而是"重启之后还能起来" —— 后者才是 PID 1 的真要求。
       #
-      # 走 hinitctl shutdown reboot：控制面 -> SVCMGR_REBOOT -> RB_AUTOBOOT。
+      # 走 hinitctl reboot：控制面 -> SVCMGR_REBOOT -> RB_AUTOBOOT。
       - name: Reboot from PID 1 and come back up
         run: |
           set -eu
@@ -374,7 +374,7 @@ jobs:
           # 但它是"PID 1 该不该收到这个信号"的问题，不是"收到以后做了什么"；
           # 内核给 init 的 SIGNAL_UNKILLABLE 保护会让这类断言时绿时红。
           # shutdown reboot 走的是 socket -> SVCMGR_REBOOT，确定送得到。
-          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\nmkdir -p /run\n(sleep 5; /hinitctl shutdown reboot) &\nexec /hinit\n' \
+          printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmknod /dev/null c 1 3\nmkdir -p /run\n(sleep 5; /hinitctl reboot) &\nexec /hinit\n' \
             > initramfs/init
           # 配置也必须换：上面那份带 chain-to，而 chain-to 是在 boot_late 之前
           # 无条件 exec 的（init.c:183），chain 里是 poweroff -f —— 留着它，
