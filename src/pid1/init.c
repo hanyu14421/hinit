@@ -1,4 +1,5 @@
 #include "pid1/init.h"
+#include "pid1/procparse.h"
 #include "core/prim.h"
 #include "svc/svcdef.h"
 #include "pid1/svcmgr.h"
@@ -79,15 +80,28 @@ int proc_is_trustworthy(void)
     g_proc_why = "";
     /* 四道，从"我的 syscall 还能不能信"往下退。
      *
+     * 先说清楚这四道是什么、不是什么：它们都是**排除已知形态**的纵深防御，
+     * 没有一条是证明。谁有能力控制整个模拟环境（自己实现一个 procfs、或者
+     * 自己当 tracer 并且连 status 一起伪造），就能骗过其中任意一条。所以
+     * 设计上不指望某一条兜住全部 —— 每条各自能独立拒绝，拒绝之后的下游
+     * （cgroup 写不进去就降级）也不依赖这里的结论。
+     *
      * 0) TracerPid 必须为 0。
      *    这一条在最前面，因为它压过后面全部。被 ptrace 时，tracer 改写的是
      *    syscall 的返回值本身 —— proot 就是这么工作的：它把 open/stat/readlink
      *    的返回结果换成 rootfs 里的那些。那种情况下 statfs 报 f_type=0x9fa0、
      *    stat 报一个 0xE0000000 以上的 inode，全都是 tracer 替我看见的，
-     *    不是内核说的。所以后面三条的前提是这一条成立。
+     *    不是内核说的。
      *
-     *    这一条也不依赖名字：我们只读这个数字本身，不问是谁 trace 我。
-     *    （不是"comm 以 proot 开头"那种判据 —— 那种谁都能改。）
+     *    但它只是"排除已知的 ptrace 前缀"，不是"证明可信"：
+     *      - 有能力的 tracer 可以连 /proc/self/status 的内容一起伪造；
+     *      - TracerPid 的数值还受 pid namespace 可见性影响；
+     *      - 合法的 strace / gdb 也会让这个值非零 —— 那时 hinit 会拒绝当
+     *        PID 1，这是预期行为，不是 bug，也不提供绕过开关。
+     *    所以它只能单向用：非 0 一定不信；为 0 也不宣称可信，继续往下查。
+     *
+     *    这一条不依赖名字：只读这个数字本身，不问是谁 trace 我。（不是
+     *    "comm 以 proot 开头"那种判据 —— 那种谁都能改。）
      *
      *    场景对照：真 chroot、真 docker、真 pid namespace 里 TracerPid 都是 0，
      *    不受影响；只有 ptrace 系的环境被挡下，而那里本来就什么都不该信。
@@ -101,7 +115,8 @@ int proc_is_trustworthy(void)
      *
      * 3) 自洽：/proc/self 指向自己的 pid，/proc/self/status 的 Pid 也等于它。
      *    这一条只能排除半成品 —— 伪造的文件当然能自己写对 Pid，它证明不了
-     *    任何事。
+     *    任何事。解析走 proc_parse_pid_line()，格式异常一律当不可信：把
+     *    "TracerPid: abc" 读成 0 就是放行，那是 fail-open。
      *
      * 仍然承认边界：没有 tracer 的前提下，一个宿主的真 procfs 被 bind 到
      * /proc，1、2、3 全过，而 /proc/self/cgroup 确实是宿主的路径。这一条
@@ -113,15 +128,22 @@ int proc_is_trustworthy(void)
     }
     char line[256];
     long tracer = -1;
+    int seen = 0;   /* 0 没找到，1 解析成功，2 找到但格式不对 */
     while (fgets(line, sizeof line, sf)) {
-        if (strncmp(line, "TracerPid:", 10) != 0) continue;
-        tracer = strtol(line + 10, NULL, 10);
-        break;
+        const int r = proc_parse_pid_line(line, "TracerPid", &tracer);
+        if (r == 0) { seen = 1; break; }
+        if (r == -EINVAL) { seen = 2; break; }
     }
     fclose(sf);
+    if (seen != 1) {
+        g_proc_why = seen == 2
+            ? "TracerPid 字段格式异常：判据不接受读歪的输入，一律当不可信"
+            : "读不到 TracerPid 字段：procfs 不完整";
+        return 0;
+    }
     if (tracer != 0) {
         g_proc_why = "TracerPid 非 0：syscall 返回值可被 tracer 改写，/proc 内容一律不算数";
-        return 0;   /* 负数是"读不到"，同样不放行 */
+        return 0;
     }
 
     struct statfs sfst;
@@ -164,15 +186,14 @@ int proc_is_trustworthy(void)
         return 0;
     }
     int ok = 0;
+    long pid = -1;
     while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "Pid:", 4) != 0) continue;
-        char *p = line + 4;
-        while (*p == ' ' || *p == '\t') p++;
-        ok = (strtol(p, NULL, 10) == (long)getpid());
-        break;
+        const int r = proc_parse_pid_line(line, "Pid", &pid);
+        if (r == 0) { ok = (pid == (long)getpid()); break; }
+        if (r == -EINVAL) { ok = 0; break; }   /* 格式异常同样不放行 */
     }
     fclose(f);
-    if (!ok) g_proc_why = "/proc/self/status 的 Pid 不是自己";
+    if (!ok) g_proc_why = "Pid 字段不是自己的 pid，或者格式异常";
     return ok;
 }
 

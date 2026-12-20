@@ -62,6 +62,7 @@ core_src = files(
   'src/svc/control.c',
   'src/pid1/svcmgr.c',
   'src/pid1/init.c',
+  'src/pid1/procparse.c',
   'src/pid1/user.c',
 )
 
@@ -151,6 +152,13 @@ test_control = executable('test_control',
 test('control', test_control, suite: 'unit')
 
 test('assert', test_assert, suite: 'unit')
+
+# 安全判据的解析单测：畸形输入只能靠穷举打，环境碰不到。
+test_procparse = executable('test_procparse',
+  'tests/test_procparse.c', 'src/pid1/procparse.c',
+  include_directories: inc,
+  override_options: ['b_ndebug=true'])
+test('procparse', test_procparse, suite: 'unit')
 
 # ---- 集成：走真的 svcmgr_run()，单测 control.c 抓不到全局状态 ----
 py3 = find_program('python3', required: false)
