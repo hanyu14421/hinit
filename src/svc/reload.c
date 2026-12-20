@@ -1,4 +1,5 @@
 #include "svc/reload.h"
+#include "svc/svclog.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -6,7 +7,8 @@
 
 /* 运行时字段：reload 时一律不碰。判断标准是"这东西描述的是过去发生过的事，
  * 不是接下来该怎么做" —— pid、状态、重启计数、cgroup、日志管道都属于这类。 */
-static void keep_runtime(service_t *dst, const service_t *src)
+/* src 非 const：环形缓冲要搬所有权（搬完把源清空），不是复制。 */
+static void keep_runtime(service_t *dst, service_t *src)
 {
     /* 这两行是"恢复备份"，不是"转移状态"：值在这一刻之前就存在，
      * 不存在任何"从 A 变到 B"的语义。判据对 cur 的约束是"不许凭空造状态"。 */
@@ -34,6 +36,15 @@ static void keep_runtime(service_t *dst, const service_t *src)
     dst->ready_reg         = src->ready_reg;
     memcpy(dst->out_buf, src->out_buf, sizeof dst->out_buf);
     dst->out_len           = src->out_len;
+
+    /* 环形缓冲是 malloc 的，不指向 cfg 的存储，直接搬。搬完把源清空 ——
+     * 两个槽指着同一块内存，谁先被回收另一个就成了悬空的。 */
+    dst->log_ring = src->log_ring;
+    dst->log_cap  = src->log_cap;
+    dst->log_used = src->log_used;
+    dst->log_wpos = src->log_wpos;
+    src->log_ring = NULL;
+    src->log_cap  = src->log_used = src->log_wpos = 0;
 }
 
 /* 同表内搬槽：把 src 的全套存储、配置、运行时搬到 dst，并把指针重新指向
@@ -169,7 +180,12 @@ int svc_reload(config_t *cfg, const char *dir, reload_report_t *rep,
         for (int i = 0; gone && i < fresh.n; i++)
             if (strcmp(fresh.svcs[i].name, nm) == 0) gone = 0;
 
-        if (gone && reclaimable(&cfg->svcs[k])) continue;
+        if (gone && reclaimable(&cfg->svcs[k])) {
+            /* 槽被摘掉，环形缓冲跟着走。不像别的字段那样"进程退出就收"：
+             * 长期跑 PID 1 的人 reload 是家常便饭，每次漏一份是累积泄漏。 */
+            log_ring_release(&cfg->svcs[k]);
+            continue;
+        }
 
         if (dst != k) {
             memcpy(cfg->names[dst],     cfg->names[k],     CFG_MAX_NAME);

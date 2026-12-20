@@ -170,7 +170,7 @@ test('consume', test_consume, suite: 'unit')
 
 test_control = executable('test_control',
   'tests/test_control.c', 'src/svc/control.c', 'src/svc/sock.c',
-  'src/core/state.c',
+  'src/svc/svclog.c', 'src/svc/svclex.c', 'src/core/state.c',
   include_directories: inc,
   override_options: ['b_ndebug=true'])
 

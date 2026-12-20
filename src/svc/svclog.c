@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -11,12 +12,9 @@
 int log_type_set(service_t *s, const char *v, const char *fname, int lineno,
                  char *err, size_t errlen)
 {
-    /* buffer 现在等价于 journal（进 PID 1 的统一日志）。它和"真正的环形缓冲
-     * + catlog"还差一个存放层，这里不假装有 —— 但也不是无声降级：
-     * 统一日志本来就比"每人一份内存缓冲"更接近 hinit 的取向。 */
     if (!strcmp(v, "file"))        s->out_mode = OUT_FILE;
     else if (!strcmp(v, "none"))   s->out_mode = OUT_DISCARD;
-    else if (!strcmp(v, "buffer")) s->out_mode = OUT_JOURNAL;
+    else if (!strcmp(v, "buffer")) s->out_mode = OUT_BUFFER;
     else if (!strcmp(v, "pipe"))   s->out_mode = OUT_PIPE;
     else {
         perr(err, errlen, fname, lineno,
@@ -87,4 +85,94 @@ int log_pipe_read_end(const service_t *src)
     if (!src || src->log_r < 0) return -1;
     const int r = dup(src->log_r);
     return r < 0 ? -1 : r;
+}
+
+/* 每个服务的缓冲上限。4000 是 dinit 的默认值量级 —— 够装几十行，
+ * 又不至于让 100 个服务各占 1 MiB。 */
+#define LOG_BUF_DEFAULT 4000u
+#define LOG_BUF_MAX     (1024u * 1024u)
+
+int log_buffer_size_set(service_t *s, const char *v, const char *fname, int lineno,
+                        char *err, size_t errlen)
+{
+    char *end = NULL;
+    errno = 0;
+    const unsigned long n = strtoul(v, &end, 10);
+    /* errno 也判：溢出返回 ULONG_MAX，只看范围和符号会把溢出当有效值。
+     * 0 单独拒绝 —— "零字节缓冲"不是配置，是把日志关掉的另一种写法，
+     * 那种写法已经有了（log-type = none）。 */
+    if (errno || !end || *end || n == 0 || n > LOG_BUF_MAX) {
+        perr(err, errlen, fname, lineno,
+             "log-buffer-size 要 1..%u 字节，得到 '%s'", LOG_BUF_MAX, v);
+        return -EINVAL;
+    }
+    s->log_bsize_cfg = (unsigned)n;
+    return 0;
+}
+
+static int log_ring_ensure(service_t *s)
+{
+    const size_t want = s->log_bsize_cfg ? s->log_bsize_cfg : LOG_BUF_DEFAULT;
+    if (s->log_ring && s->log_cap == want) return 0;
+
+    char *p = realloc(s->log_ring, want);
+    if (!p) return -ENOMEM;             /* 旧缓冲原样留着，比清空强 */
+    s->log_ring = p;
+    s->log_cap  = want;
+    s->log_used = 0;
+    s->log_wpos = 0;
+    return 0;
+}
+
+void log_buf_append(service_t *s, const char *line, size_t n)
+{
+    if (!s->log_ring || s->log_cap == 0) {
+        if (log_ring_ensure(s) < 0) return;
+    }
+
+    /* 单行比整个缓冲还长：只留尾部。头被截掉的日志仍然比整条丢掉好 ——
+     * "谁报的错"通常在后半句。 */
+    if (n >= s->log_cap) {
+        line += n - (s->log_cap - 1);
+        n = s->log_cap - 1;
+    }
+
+    /* 换行也算进容量，否则单行超长时缓冲里永远拼不出完整记录 */
+    const char nl = '\n';
+    for (int pass = 0; pass < 2; pass++) {
+        const char *src = pass ? &nl : line;
+        const size_t len = pass ? 1 : n;
+        const size_t first = s->log_cap - s->log_wpos;
+        if (len <= first) {
+            memcpy(s->log_ring + s->log_wpos, src, len);
+        } else {
+            memcpy(s->log_ring + s->log_wpos, src, first);
+            memcpy(s->log_ring, src + first, len - first);
+        }
+        s->log_wpos = (s->log_wpos + len) % s->log_cap;
+        s->log_used = (s->log_used + len > s->log_cap) ? s->log_cap
+                                                       : s->log_used + len;
+    }
+}
+
+void log_ring_release(service_t *s)
+{
+    free(s->log_ring);
+    s->log_ring = NULL;
+    s->log_cap = s->log_used = s->log_wpos = 0;
+}
+
+size_t log_buf_read(const service_t *s, char *out, size_t cap)
+{
+    if (!s->log_ring || s->log_used == 0 || cap == 0) return 0;
+
+    /* 满的时候最旧的那字节就在写指针上；没满就在 0。 */
+    const size_t start = (s->log_used == s->log_cap) ? s->log_wpos : 0;
+    size_t want = s->log_used;
+    if (want > cap - 1) want = cap - 1;   /* 留一个位置给 NUL，调用方直接当字符串用 */
+
+    for (size_t i = 0; i < want; i++)
+        out[i] = s->log_ring[(start + i) % s->log_cap];
+    out[want] = '\0';
+    return want;
 }

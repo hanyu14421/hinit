@@ -1,4 +1,5 @@
 #include "svc/control.h"
+#include "svc/svclog.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -129,6 +130,14 @@ int control_parse(const char *req, ctl_req_t *out)
             strcmp(out->action, "halt")     != 0)
             return -EINVAL;
         out->cmd = CTL_CMD_SHUTDOWN;
+        return 0;
+    }
+
+    /* catlog 排在 start 之前：两个动词都带 name，而 "start" 不是 "catlog"
+     * 的子串，顺序其实无关 —— 但显式一条命令一条分支比藏在下面清楚。 */
+    if (strstr(req, "\"catlog\"")) {
+        if (parse_name(req, out->name, sizeof out->name) < 0) return -EINVAL;
+        out->cmd = CTL_CMD_CATLOG;
         return 0;
     }
 
@@ -298,4 +307,73 @@ int control_respond(const char *req, const service_t *svcs, int n,
     if (control_parse(req, &q) < 0 || q.cmd != CTL_CMD_STATUS)
         return control_render_err("unknown command", out, cap);
     return control_render_status(svcs, n, out, cap);
+}
+
+/* 日志是外部进程写出来的字节流：可能带引号、反斜杠、裸控制字符。
+ * 原样塞进 NDJSON 会把这条记录弄坏，而控制面是"一行一条"的协议 ——
+ * 坏一行不是丢一条日志，是让这一整次读取卡在半条记录上。
+ * 只算长度时传 dst = NULL。返回值是"完整写出需要的字节数"。 */
+static size_t json_esc(char *dst, size_t cap, const char *src, size_t n)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char ch = (unsigned char)src[i];
+        char tmp[8];
+        size_t tl;
+
+        if (ch == '"' || ch == '\\') { tmp[0] = '\\'; tmp[1] = (char)ch; tl = 2; }
+        else if (ch == '\n') { tmp[0] = '\\'; tmp[1] = 'n'; tl = 2; }
+        else if (ch == '\t') { tmp[0] = '\\'; tmp[1] = 't'; tl = 2; }
+        else if (ch == '\r') { tmp[0] = '\\'; tmp[1] = 'r'; tl = 2; }
+        else if (ch < 0x20)   { tl = (size_t)snprintf(tmp, sizeof tmp, "\\u%04x", ch); }
+        else { tmp[0] = (char)ch; tl = 1; }   /* >=0x80 原样透传：日志是字节流，不假装它是 UTF-8 */
+
+        if (dst && o + tl < cap) memcpy(dst + o, tmp, tl);
+        o += tl;
+    }
+    return o;
+}
+
+int control_render_catlog(const service_t *s, char *out, size_t cap)
+{
+    /* 控制面一次回 4 KiB，环形缓冲可以到 1 MiB —— 装不下。所以给的是
+     * "尾部整行"，并且截断了就明说：一个看起来完整、其实少了一半的日志
+     * 比明确说"只给了最后 N 字节"更难查问题。 */
+    enum { RAW_CAP = 1024 };
+    char raw[RAW_CAP];
+    const size_t got = log_buf_read(s, raw, sizeof raw);
+
+    size_t n = got;
+    int cut = s->log_used > got;   /* 缓冲里还有更早的没进来 */
+
+    if (cut) {
+        const char *nl = memchr(raw, '\n', n);
+        if (nl) {                    /* 丢掉被切半的第一行，不吐残行 */
+            const size_t skip = (size_t)(nl + 1 - raw);
+            n -= skip;
+            memmove(raw, nl + 1, n);
+        }
+    }
+
+    char name[128];
+    const size_t nneed = json_esc(NULL, 0, s->name, strlen(s->name));
+    (void)json_esc(name, sizeof name, s->name, strlen(s->name));
+    name[nneed < sizeof name ? nneed : sizeof name - 1] = '\0';
+
+    const int hw = snprintf(out, cap, "{\"ok\":true,\"name\":\"%s\",\"log\":\"", name);
+    if (hw < 0 || (size_t)hw >= cap) return -ENOSPC;
+
+    size_t o = (size_t)hw;
+    const size_t esc_cap = (cap > o + 64) ? cap - o - 64 : 0;   /* 留够收尾 */
+    const size_t need = json_esc(NULL, 0, raw, n);
+    const size_t w = esc_cap ? json_esc(out + o, esc_cap, raw, n) : 0;
+    o += (w < esc_cap) ? w : esc_cap - 1;
+
+    if (need > esc_cap - 1) cut = 1;
+    if (w >= esc_cap) o = (size_t)hw + esc_cap - 1;
+
+    const int tw = snprintf(out + o, cap - o, "\",\"bytes\":%zu,\"truncated\":%s}\n",
+                            s->log_used, cut ? "true" : "false");
+    if (tw < 0 || (size_t)tw >= cap - o) return -ENOSPC;
+    return 0;
 }

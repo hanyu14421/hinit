@@ -21,6 +21,20 @@
 int log_type_set(service_t *s, const char *v, const char *fname, int lineno,
                  char *err, size_t errlen);
 
+/* log-buffer-size：正数，上限 1 MiB（每个服务一份，PID 1 没有堆预算可挥霍）。 */
+int log_buffer_size_set(service_t *s, const char *v, const char *fname, int lineno,
+                        char *err, size_t errlen);
+
+/* 追加一行（不含换行，这里补）。环形满了覆盖最旧的。 */
+void log_buf_append(service_t *s, const char *line, size_t n);
+
+/* 释放环形缓冲。进程退出时不做也没事（内核收），但测试和 reload 摘槽
+ * 之后要调 —— 一个"只增不减"的分配点，sanitizer 一定会指出来。 */
+void log_ring_release(service_t *s);
+
+/* 把缓冲内容按"从旧到新"拷进 out（带换行），返回拷贝的字节数（可能被截断）。 */
+size_t log_buf_read(const service_t *s, char *out, size_t cap);
+
 /* 配置期校验：
  *   ① consumer-of 指向的服务必须存在且 log-type = pipe；
  *   ② consumer 自己只能 process / bgprocess（scripted 跑完就退，接不住）。 */

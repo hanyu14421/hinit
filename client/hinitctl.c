@@ -25,6 +25,7 @@ static void usage(FILE *f, const char *argv0)
         "  table               打印状态机转移表\n"
         "  reload              重新读配置目录（不重启）\n"
         "  log [-f] [name]     看统一日志；-f 持续跟读（不带名字看全部）\n"
+        "  catlog <name>       看某个 log-type=buffer 服务的最近输出\n"
         "  start  <name>       启动服务\n"
         "  stop   <name>       停止服务\n"
         "  trigger <name>      推开 triggered 服务的就绪门（一次，此后一直开着）\n"
@@ -173,7 +174,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(c, "table")) {
         snprintf(req, sizeof req, "{\"cmd\":\"table\"}\n");
     } else if (!strcmp(c, "start") || !strcmp(c, "stop") ||
-               !strcmp(c, "trigger")) {
+               !strcmp(c, "trigger") || !strcmp(c, "catlog")) {
         if (ci + 1 >= argc) {
             fprintf(stderr, "hinitctl: %s 需要服务名\n", c);
             return 2;
@@ -189,6 +190,37 @@ int main(int argc, char **argv)
 
     char resp[RESP_MAX];
     if (talk(sock, req, resp, sizeof resp) < 0) return 1;
+
+    /* catlog 回的是一段 JSON，但人要看的是日志本身：取出 log 字段、
+     * 还原转义后直接打。仍然按 ok 决定退出码 —— 是错的命令就得让脚本看得见。 */
+    if (!strcmp(c, "catlog") && strstr(resp, "\"ok\":true")) {
+        if (strstr(resp, "\"truncated\":true"))
+            fprintf(stderr, "hinitctl: 只显示最近一段，缓冲里更早的被覆盖了\n");
+        const char *p = strstr(resp, "\"log\":\"");
+        if (p) {
+            for (p += 7; *p && *p != '"'; p++) {
+                if (*p != '\\') { putchar(*p); continue; }
+                if (!*++p) break;
+                switch (*p) {
+                case 'n': putchar('\n'); break;
+                case 't': putchar('\t'); break;
+                case 'r': putchar('\r'); break;
+                case 'u': {
+                    unsigned v = 0;
+                    for (int k = 1; k <= 4 && p[k]; k++) {
+                        const char h = p[k];
+                        v = v * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                    }
+                    p += 4;
+                    putchar((int)(v & 0xff));
+                    break;
+                }
+                default: putchar(*p);   /* \" 和 \\ 落这里 */
+                }
+            }
+        }
+        return 0;
+    }
 
     fputs(resp, stdout);
     if (resp[0] && resp[strlen(resp) - 1] != '\n') fputc('\n', stdout);

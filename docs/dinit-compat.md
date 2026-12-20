@@ -276,7 +276,6 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `start-interruptible` `skippable` | 已实现，见 C9。两个键一起做才有意义：一个说"启动可以被打断"，一个说"被打断就算跑过了" |
 | `kill-all-on-stop` | 关机脚本专用：停这个服务之前先给系统里**所有别的**进程发 TERM、再发 KILL。hinit 的关机流程已经在 `stop_all` 之后用 `kill(-1)` 兜孤儿（`pid1/init.c`），位置和意图一样；再给单个服务开这个口子，等于允许配置在非关机时刻删掉别人的进程 |
 | `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
-| `log-buffer-size` | 只对 `log-type = buffer` 有意义，而 hinit 的 buffer 走统一日志（见 C10），没有可调上限。要做得先有"环形缓冲 + catlog"那一层 |
 | `always-chain` | hinit 把 `chain-to` 提到系统级并在 `boot_late()` 前无条件执行，行为已经等价，没有单独的服务级开关可说 |
 
 ## 已经对上的
@@ -294,6 +293,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `rlimit-core/data/addrspace` `no-new-privs` `ioprio` | 已实现。`rlimit-*` 接受 `soft[:hard]` 和 `unlimited`；`ioprio` 四档 `none/idle/realtime:PRIO/best-effort:PRIO` |
 | `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现 |
 | `log-type = pipe` + `consumer-of` | 已实现，见 C10 |
+| `log-type = buffer` + `log-buffer-size` | 已实现（环形缓冲 + `hinitctl catlog`），见 C11 |
 | `runs-on-console` `starts-on-console` `shares-console` | 已实现，单例仲裁：系统只有一个 console，`runs`/`starts` 独占（有人占着就排队，不是失败），`shares` 既不挡人也不被挡；三种互斥，后写的赢。配了 console 就 `PRIM_OUT_NONE`（dinit 同样规定 `log-type` 对 console 服务无效）。**`/dev/console` 打不开时配置期直接报错**，不让服务在表里静静躺着 down |
 | `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
 | `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
@@ -312,6 +312,42 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C11. `log-type = buffer` + `log-buffer-size` + `catlog`：攒在内存里，谁来看
+
+和 C10 的 pipe 是两条不同的路，别再混：pipe 是**有第二个进程在消费**，
+buffer 是**没人消费、等控制面来查**。所以 buffer 不再等于统一日志的别名 ——
+那是个偷懒的等价，加 `log-buffer-size` 的时候会立刻露馅（改了容量却没有任何
+东西跟着变）。
+
+四条设计：
+
+1. **环形，满了覆盖最旧的。** 留的是"最近发生了什么"，不是"最早那几行装满了
+   就再也不记"。后者在长跑服务上等于日志停在开机那一刻。
+2. **单行超过整个容量时只留尾部。** 整条丢掉的话，报错信息（通常在后半句）
+   一起没了；半行也比没有强，而且拼接逻辑保证不会出现半条记录。
+3. **`catlog` 一次只回 4 KiB，所以只给尾部整行。** 被切半的第一行直接丢弃 ——
+   吐一行残缺的日志比不吐更误导。真截断了就带 `"truncated":true`，
+   不假装那是全部。
+4. **日志内容是外部进程写的字节流，进 JSON 前必须转义。** 一个带引号或裸
+   控制字符的日志行会把这一整条 NDJSON 弄坏，而控制面是"一行一条" ——
+   坏一行不是丢一条日志，是让这次读取卡在半条记录上。`< 0x20` 转 `\u00XX`，
+   `>= 0x80` 原样透传（不假装它是 UTF-8，转码也做不到）。
+
+**踩到的真 bug：`OUT_BUFFER` 在 `pilot_start()` 里落到了 `PRIM_OUT_NONE`。**
+存储层、（配置）解析层、控制面全都对，但服务的 stdout 直接进了 `/dev/null` ——
+`catlog` 永远返回空，而且"空"和"还没写"分不开。只有端到端判据能抓到它，
+单测（直接调 `log_buf_append`）会一路绿。教训：**新增一种 out_mode 必须回头
+把 spawn 那边的三处 `om` 选择一起改**（`pilot_start` 与两处重拉路径）。
+
+**reload 时搬指针，不复制。** `log_ring` 是 `malloc` 的，`svc_rt_move` 是表内
+搬槽 —— 直接搬地址，然后把源指针清空。复制就成了两块内存各自持有半份历史，
+而且源槽被回收时连同目标那份一起 `free` 掉。
+
+判据：单测 25 checks（容量解析含溢出与 0、环形覆盖、旧→新顺序、超长行留尾部、
+小缓冲补 NUL、空缓冲返回 0）+ 集成第 12 组（两行都拿到且顺序对、容量真的在顶
+掉最旧的、非 buffer 服务和非存在服务都明确报错、buffer 内容不进统一日志）。
+顺序那条注入过（把读起点固定成 0）确认会 FAIL。
 
 ### C10. `log-type = pipe` + `consumer-of`：管道归 hinit，不归任何一边
 
@@ -337,10 +373,6 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 名字在**配置期**就解析成 `cons_src` 指针：`pilot_start()` 的签名里只有
 `service_t *s`，拿不到整张表，运行期按名字扫全表既慢又要多传一个参数。
 配置加载完成后 `svcs` 数组不再搬，指针稳定。
-
-`log-type = buffer` 现在是统一日志的别名（不是环形缓冲）。真正的 buffer 需要
-"存放层 + catlog"一整套，没做就不假装有 —— 但也不报错，因为统一日志本身就比
-"每人一份内存缓冲"更接近 hinit 的取向，只是**不能**再声称 `log-buffer-size` 生效。
 
 判据一条就够，但必须是端到端的：`w` 输出 `hello-from-w`，`c`（`head -1`）
 把它写进文件，测试读文件比对内容。只判"配置解析没报错"的话，接错 fd 的实现

@@ -136,7 +136,7 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     /* 配了 console 就不接日志：输出去了终端，再落一份文件是两套重定向
      * 抢同一个 fd。dinit 的文档也是这么定的（log-type 对 console 服务无效）。 */
     const int om = (s->console_mode != CON_NONE) ? PRIM_OUT_NONE
-                 : (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+                 : (s->out_mode == OUT_JOURNAL || s->out_mode == OUT_BUFFER) ? PRIM_OUT_PIPE
                  : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
                  : (s->out_mode == OUT_FILE)    ? PRIM_OUT_FILE
                  : PRIM_OUT_NONE;
@@ -715,7 +715,7 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
         }
 
         /* 停止脚本的输出也走同一套收集，不然 "为什么停不掉" 就只能靠猜。 */
-        const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+        const int om = (s->out_mode == OUT_JOURNAL || s->out_mode == OUT_BUFFER) ? PRIM_OUT_PIPE
                      : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
                      : PRIM_OUT_NONE;
         pid_t p = 0;
@@ -779,7 +779,7 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
         s->stop_ran        = 1;
         s->stop_saved_pid  = s->pid;
         s->stop_saved_pgid = s->pgid;
-        const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
+        const int om = (s->out_mode == OUT_JOURNAL || s->out_mode == OUT_BUFFER) ? PRIM_OUT_PIPE
                      : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
                      : PRIM_OUT_NONE;
         if (s->out_r >= 0) {

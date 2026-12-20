@@ -7,6 +7,7 @@
  * "日志是空的"，而"空的"和"还没来得及写"分不开。
  */
 #include "svc/svcdef.h"
+#include "svc/svclog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,65 @@ int main(void)
     wconf(dir, "c", "type = scripted\nconsumer-of = w\ncommand = /bin/true\n");
     ok(cfg_load_dir(&cfg, dir, err, sizeof err) < 0, "scripted 不能当 consumer");
     ok(strstr(err, "只对 process") != NULL, "报错说清类型限制");
+
+    /* ---- log-buffer-size 的解析 ---- */
+    service_t b;
+    memset(&b, 0, sizeof b);
+    b.name = "b";
+    b.out_mode = OUT_BUFFER;
+
+    ok(log_buffer_size_set(&b, "1000", "f", 1, err, sizeof err) == 0, "接受 1000");
+    ok(b.log_bsize_cfg == 1000, "记下的是 1000");
+    /* 0 是"零字节缓冲"，等于没配 —— 静默接受会让 catlog 永远返回空 */
+    ok(log_buffer_size_set(&b, "0", "f", 1, err, sizeof err) < 0, "拒绝 0");
+    ok(log_buffer_size_set(&b, "abc", "f", 1, err, sizeof err) < 0, "拒绝非数字");
+    ok(log_buffer_size_set(&b, "99999999", "f", 1, err, sizeof err) < 0, "拒绝超过上限");
+    /* 溢出返回 ULONG_MAX：只看范围会把溢出当成一个超大的合法值 */
+    ok(log_buffer_size_set(&b, "9999999999999999999999", "f", 1, err, sizeof err) < 0,
+       "拒绝溢出");
+
+    /* ---- 环形覆盖：满了留最近的，且从旧到新 ---- */
+    /* 16 字节正好装 4 行 4 字节（含换行），第 5 行把第一行顶掉 */
+    b.log_bsize_cfg = 16;
+    log_buf_append(&b, "aaa", 3);
+    log_buf_append(&b, "bbb", 3);
+    log_buf_append(&b, "ccc", 3);
+    log_buf_append(&b, "ddd", 3);
+    char got[256];
+    size_t n = log_buf_read(&b, got, sizeof got);
+    ok(n == 16, "装满时读回整容量");
+    ok(strstr(got, "aaa") && strstr(got, "ddd"), "没溢出前四行都在");
+
+    log_buf_append(&b, "eee", 3);
+    n = log_buf_read(&b, got, sizeof got);
+    ok(strstr(got, "eee") != NULL, "最后一次写的内容还在");
+    ok(strstr(got, "aaa") == NULL, "最旧的被覆盖掉了");
+    /* 顺序必须是旧→新：反了的话"最后发生什么"就看错 */
+    const char *p2 = strstr(got, "bbb"), *p3 = strstr(got, "eee");
+    ok(p2 && p3 && p2 < p3, "读出来是从旧到新");
+
+    log_ring_release(&b);
+
+    /* ---- 单行超过容量：只留尾部，不是整条丢掉 ---- */
+    memset(&b, 0, sizeof b);
+    b.name = "b";
+    b.log_bsize_cfg = 16;
+    const char *longline = "TAIL-MARKER-0123456789";
+    log_buf_append(&b, longline, strlen(longline));
+    n = log_buf_read(&b, got, sizeof got);
+    ok(n > 0 && n <= 16, "超长行被裁到容量内");
+    ok(strstr(got, "9\n") != NULL, "留下的是尾部");
+
+    /* ---- 调用方缓冲比内容小：截断但不越界，且仍是字符串 ---- */
+    n = log_buf_read(&b, got, 5);
+    ok(n == 4 && got[4] == '\0', "小缓冲返回 cap-1 并补 NUL");
+
+    /* ---- 没写过东西时什么都不返回 ---- */
+    log_ring_release(&b);
+    memset(&b, 0, sizeof b);
+    b.name = "b";
+    n = log_buf_read(&b, got, sizeof got);
+    ok(n == 0, "空缓冲返回 0 而不是垃圾");
 
     printf("consume: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

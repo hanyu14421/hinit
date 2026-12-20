@@ -672,6 +672,79 @@ try:
 except subprocess.TimeoutExpired:
     p11.kill()
 
+# 12) log-type = buffer + catlog：攒在内存里，控制面能取回来
+#
+#    判的是"catlog 拿到的是这个服务自己写的、顺序是旧→新、并且环形真的在
+#    顶掉最旧的"，而不是"配置解析没报错"。最后一条判据尤其重要：
+#    容量不生效时，catlog 看起来一切正常，只是它返回的是"从开机以来的全部"。
+bufcfg = os.path.join(tmp, "bufcfg")
+os.makedirs(bufcfg)
+with open(os.path.join(bufcfg, "b1.conf"), "w") as f:
+    f.write('type = process\nlog-type = buffer\nlog-buffer-size = 120\n'
+            'command = /bin/sh -c "echo BUF-ONE; echo BUF-TWO; sleep 30"\n')
+with open(os.path.join(bufcfg, "b2.conf"), "w") as f:
+    f.write('type = process\nlog-type = buffer\nlog-buffer-size = 100\n'
+            'command = /bin/sh -c "seq 1 50; sleep 30"\n')
+with open(os.path.join(bufcfg, "n1.conf"), "w") as f:
+    f.write('type = process\nlog-type = none\ncommand = /bin/sleep 30\n')
+bsock = os.path.join(tmp, "buf.sock")
+os.makedirs(os.path.join(tmp, "buflog"), exist_ok=True)
+env12 = dict(os.environ, HINIT_DIR=bufcfg, HINIT_SOCK=bsock,
+             HINIT_LOG_DIR=os.path.join(tmp, "buflog"), HINIT_NO_CGROUP="1")
+p12 = subprocess.Popen([HINIT, "--container"], env=env12,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True)
+for _ in range(300):
+    if connectable(bsock):
+        break
+    time.sleep(0.02)
+
+def ctl12(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env12, HINIT_SOCK=bsock),
+                          capture_output=True, text=True, timeout=20)
+
+# 等 b1 两行都进缓冲。不睡固定秒数 —— 慢机器上会假红。
+bout = ""
+for _ in range(120):
+    bout = ctl12("catlog", "b1").stdout
+    if "BUF-TWO" in bout:
+        break
+    time.sleep(0.05)
+ok("BUF-ONE" in bout, "catlog 拿得到第一行（%r）" % bout[:80])
+ok("BUF-TWO" in bout, "catlog 拿得到第二行")
+ok(bout.find("BUF-ONE") < bout.find("BUF-TWO"), "catlog 输出从旧到新")
+ok("{\"ok\":true" not in bout, "catlog 打的是日志本身，不是 JSON")
+
+# b2 输出 50 行 ~140 字节，容量 100 —— 最前面的必须已经被顶掉
+b2out = ""
+for _ in range(120):
+    b2out = ctl12("catlog", "b2").stdout
+    if "50" in b2out:
+        break
+    time.sleep(0.05)
+ok("50\n" in b2out, "最新一行还在（%r）" % b2out[-40:])
+ok("1\n2\n" not in b2out, "容量满了以后最旧的被顶掉，不是无限攒")
+
+# 没配 buffer 的服务：明确拒绝，不返回空串
+r = ctl12("catlog", "n1")
+ok(r.returncode != 0 and "buffer" in r.stdout, "非 buffer 服务明确报错（%r）" % r.stdout[:80])
+r = ctl12("catlog", "nope")
+ok(r.returncode != 0, "不存在的服务报错")
+
+# 缓冲里的东西不该同时进统一日志：那会让 catlog 看起来像重复
+ulog = b""
+for name in os.listdir(os.path.join(tmp, "buflog")):
+    with open(os.path.join(tmp, "buflog", name), "rb") as f:
+        ulog += f.read()
+ok(b"BUF-ONE" not in ulog, "buffer 的内容不进统一日志")
+
+p12.terminate()
+try:
+    p12.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p12.kill()
+
 for pid in (pa, pb):
     try:
         os.kill(pid, signal.SIGKILL)

@@ -29,6 +29,7 @@ typedef enum {
     CTL_CMD_TABLE,           /* 把状态机本身吐出来：调不动的时候先看表 */
     CTL_CMD_RELOAD,          /* 重新读配置目录 */
     CTL_CMD_TRIGGER,         /* triggered 服务的就绪门：推开一次，此后一直开着 */
+    CTL_CMD_CATLOG,          /* 把某个服务的 log-type=buffer 内容吐出来 */
 } ctl_cmd_t;
 
 typedef struct {
@@ -49,6 +50,8 @@ int control_render_one(const service_t *s, char *out, size_t cap);
 int control_render_err(const char *msg, char *out, size_t cap);
 int control_render_shutdown(const char *action, char *out, size_t cap);
 int control_render_table(char *out, size_t cap);
+/* log-type=buffer 的尾巴（截断时 truncated=true，不假装是全部） */
+int control_render_catlog(const service_t *s, char *out, size_t cap);
 
 /* 兼容层：只认 status 的一行进一行出。测试与单发查询用。 */
 int control_respond(const char *req, const service_t *svcs, int n,

@@ -3,6 +3,7 @@
 #include "svc/control.h"
 #include "core/prim.h"
 #include "svc/reload.h"
+#include "svc/svclog.h"
 #include "svc/sched.h"
 #include <stdlib.h>
 #include <errno.h>
@@ -155,8 +156,16 @@ static void log_rotate(void)
     }
 }
 
-static void emit_line(const service_t *s, const char *line, size_t n)
+static void emit_line(service_t *s, const char *line, size_t n)
 {
+    /* log-type = buffer：不进统一日志，只进这个服务自己的环形缓冲，
+     * 等 catlog 来取。两条路同时走的话，"日志里有一份、缓冲里又有一份"
+     * 会让 catlog 的输出看起来像重复 —— 分流必须在这里，不能放在写完之后。 */
+    if (s->out_mode == OUT_BUFFER) {
+        log_buf_append(s, line, n);
+        return;
+    }
+
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) < 0) ts.tv_sec = 0;
     struct tm tm;
@@ -495,6 +504,26 @@ static void ctl_handle(int cfd, const char *req, svcmgr_t *m, uint64_t now,
         t->triggered = 1;
         reconcile(m->svcs, m->n, now);
         if (control_render_one(t, out, sizeof out) == 0)
+            write_all(cfd, out, strlen(out));
+        return;
+    }
+
+    if (q.cmd == CTL_CMD_CATLOG) {
+        /* 取一个服务的缓冲尾巴。"服务不存在"和"这个服务没配 buffer"
+         * 都明确报错，不回落成空字符串 —— 空日志和"根本没在记"
+         * 在调用方眼里长得一模一样，那是最难查的一种失败。 */
+        service_t *t = svc_find_by_name(m->svcs, m->n, q.name);
+        if (!t) {
+            if (control_render_err("no such service", out, sizeof out) == 0)
+                write_all(cfd, out, strlen(out));
+            return;
+        }
+        if (t->out_mode != OUT_BUFFER) {
+            if (control_render_err("service is not log-type=buffer", out, sizeof out) == 0)
+                write_all(cfd, out, strlen(out));
+            return;
+        }
+        if (control_render_catlog(t, out, sizeof out) == 0)
             write_all(cfd, out, strlen(out));
         return;
     }

@@ -924,6 +924,10 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
         } else if (!strcmp(k, "log-type")) {
             if (log_type_set(s, v, fname, lineno, err, errlen) < 0) return -EINVAL;
 
+        } else if (!strcmp(k, "log-buffer-size")) {
+            if (log_buffer_size_set(s, v, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+
         } else if (!strcmp(k, "consumer-of")) {
             /* 消费另一个服务的输出（它必须是 log-type = pipe）。
              * 名字长度上限和别的名字字段一致。 */

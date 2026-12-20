@@ -44,6 +44,10 @@ typedef enum {
      * （consumer-of）。管道归 hinit 所有，两端都留在 service_t 里 ——
      * 服务重启时复用同一条，否则消费者那边会看到对端换了一个新管道。 */
     OUT_PIPE,
+    /* dinit 的 log-type=buffer：攒在内存里，等 dinitctl catlog 来取。
+     * 和 pipe 的区别是"有没有第二个进程在消费"；和 journal 的区别是
+     * "谁能查"—— 统一日志是全局流水，这个是每个服务一小段最近的历史。 */
+    OUT_BUFFER,
 } out_mode_t;
 
 /* 就绪通知的三档。NONE 是默认 —— 不配就是"exec 成功即就绪"，
@@ -157,6 +161,14 @@ typedef struct service {
      * 不关它，所以消费者读不到 EOF —— 这是有意的：管道要跨服务重启复用，
      * 关了就只能换一条新的，而消费者手里还是旧的。 */
     int         log_r, log_w;
+
+    /* log-type = buffer 的环形缓冲。按行存，超容量覆盖最旧的 —— 留"最近
+     * 发生了什么"，而不是"最早那几行满了就再也不记"。 */
+    char       *log_ring;
+    size_t      log_cap;        /* 字节容量，0 = 还没分配 */
+    size_t      log_used;       /* 已有内容字节数（<= log_cap） */
+    size_t      log_wpos;       /* 下一次写的位置 */
+    unsigned    log_bsize_cfg;  /* log-buffer-size，0 = 默认 4000 */
     char      **argv;
     /* 停止脚本。NULL = 没有，停止时按 term-signal 走。
      * scripted 用它做清理；process/bgprocess 用它"代替"发信号
