@@ -92,11 +92,11 @@ jobs:
             # 分法：target 不在，就自己编一次 `clang -static`。
             #   clang 也编不出来  -> 环境不支持静态链接，跳过（能力不是义务）
             #   clang 编得出来    -> meson.build 的探测有问题，那是真 bug
-            if meson introspect bdir/static --targets 2>/dev/null | grep -q hinit-static; then
+            if meson introspect bdir/static --targets 2>/dev/null | grep hinit-static > /dev/null; then
               CC=clang meson compile -C bdir/static hinit-static
               test -x bdir/static/hinit-static \
                 || { echo "::error::hinit-static 没编出来"; ls -l bdir/static/ || true; exit 1; }
-              if readelf -l bdir/static/hinit-static | grep -q INTERP; then
+              if readelf -l bdir/static/hinit-static | grep INTERP > /dev/null; then
                 echo "::error::期望静态二进制，却有解释器"
                 exit 1
               fi
@@ -281,7 +281,7 @@ jobs:
             bin="$(find bdir -type f -name hinit-static -perm -u+x | head -1)"
             test -n "$bin"
             echo "checking $bin"
-            if readelf -l "$bin" | grep -q INTERP; then
+            if readelf -l "$bin" | grep INTERP > /dev/null; then
               echo "期望静态二进制，却有解释器：" >&2
               readelf -l "$bin" | grep -A1 INTERP >&2
               exit 1

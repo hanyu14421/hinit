@@ -541,7 +541,7 @@ jobs:
             '
 
           for i in $(seq 1 50); do
-            docker logs hinit-pid1 2>&1 | grep -q "loaded 1 services" && break
+            docker logs hinit-pid1 2>&1 | grep "loaded 1 services" > /dev/null && break
             sleep 0.2
           done
           docker logs hinit-pid1
@@ -614,7 +614,7 @@ jobs:
               # 这两条日志在 pilot.c 里是分开打的，正好能分辨。
               docker exec hinit-pid1 /src/build/hinitctl log c 2>/dev/null | tail -10 || true
               if docker exec hinit-pid1 /src/build/hinitctl log c 2>/dev/null \
-                   | grep -q "leftover children in pgroup"; then
+                   | grep "leftover children in pgroup" > /dev/null; then
                 echo "::error::是靠进程组清的 —— 那说明 cgroup 没生效，这条测试没验到它想验的东西"
                 exit 1
               fi ;;
@@ -641,7 +641,10 @@ jobs:
           # docker 塞进来的那些进程。
           test "$code" != 137
           # 收孤儿这一步是 PID 1 的核心职责，必须在日志里留下痕迹
-          docker logs hinit-pid1 2>&1 | grep -q "shutting down"
+          # grep -q 一命中就退出，上游 docker logs 的 write 随即拿 SIGPIPE，
+          # bash -eo pipefail 会把它当成 step 的退出码（141）。
+          # 读全量再判，别让它提前关管道。
+          docker logs hinit-pid1 2>&1 | grep "shutting down" > /dev/null
 
   # Droidspaces 的 reboot 是容器重启（文档原话："Running reboot inside the
   # container boots it again with the config it started with, as LXC does"），
