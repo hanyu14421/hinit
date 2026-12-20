@@ -111,6 +111,13 @@ jobs:
               tail -8 /tmp/probe.err || true
               echo "--- 有没有静态库 ---"
               find /usr/lib /lib -name libc.a -o -name crt1.o 2>/dev/null | head -5 || true
+              # 实测的缺口是 libunwind.a（clang 静态链接要用 LLVM 的 unwind），
+              # 不是 libc.a —— musl-devel-static 已经装上了。
+              # chimera 只发 libunwind-nongnu-devel-static，那是 GNU 实现，
+              # 换进来链接得过但 ABI 不是 clang 要的那个，所以不拿它凑。
+              if grep -q libunwind /tmp/probe.err; then
+                echo "缺的是 libunwind.a，不是 libc —— 这个发行版没发 clang 能用的静态 unwind"
+              fi
               echo "::notice::静态二进制是能力探测的结果，不是每个发行版都有。动态那两轮已经全过，这一项跳过。"
             fi
             echo "::endgroup::"
