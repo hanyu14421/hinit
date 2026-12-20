@@ -124,7 +124,13 @@ test_sock = executable('test_sock',
   include_directories: inc,
   override_options: ['b_ndebug=true'])
 
+
 test('sock', test_sock, suite: 'unit')
+
+test_spawn = executable('test_spawn',
+  'tests/test_spawn.c', 'src/core/prim.c', 'src/core/parse.c',
+  include_directories: inc)
+test('spawn', test_spawn, suite: 'unit')
 
 test('state', test_state, suite: 'unit')
 

@@ -204,8 +204,7 @@ void cfg_build_envp(config_t *cfg, int idx)
  * 那就别写这一行；把空当真会让人以为写了就算数。
  */
 /* rlimit 的一个值：十进制或 unlimited。unlimited 编码成 -2（rlim_t 里就是
- * RLIM_INFINITY），-1 留给"没配" —— 两者必须分开，否则"我要无限"
- * 和"我不管"在子进程里变成同一件事。 */
+ * RLIM_INFINITY），-1 留给"没配" —— 不分开，"我要无限"和"我不管"就是一件事。 */
 static int rlim_value(const char *t, const char *key, const char *which,
                       const char *fname, int lineno, char *err, size_t errlen, long *out)
 {
@@ -221,8 +220,8 @@ static int rlim_value(const char *t, const char *key, const char *which,
 }
 
 /* soft[:hard]，只写一个则两者相同 —— 和 rlimit-nofile 同一套写法。
- * 抽成函数是因为三个键共用；三份复制会各自长歪，这套东西已经有
- * 一次"单位搞反"的先例了。 */
+ * 抽成函数是因为三个键共用；三份复制会各自长歪（这套东西已经有过一次
+ * "单位搞反"的先例）。 */
 static int parse_rlim_pair(const char *v, const char *key, long rl[2],
                            const char *fname, int lineno, char *err, size_t errlen)
 {
@@ -558,10 +557,9 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
              * （command 空串被 lex_split 拒、rlimit 空串被格式检查拒），
              * 不会静默变成"跑一个空命令"这种状态。 */
             lex_rtrim(k);
-            /* 无值键的键名里不可能有空白。有空白说明这行本意是
-             * "key value"，只是漏了分隔符 —— 这时报"缺 '=' 或 ':'"
-             * 比报"未知键 'type process'"有用：后者让人以为自己写了个
-             * 不存在的键，其实是少打了个等号。 */
+            /* 无值键的键名里不可能有空白。有空白说明这行本意是 "key value"，
+             * 只是漏了分隔符 —— 报"缺 '=' 或 ':'"比报"未知键 'type process'"
+             * 有用：后者让人以为自己写了个不存在的键，其实是少打了个等号。 */
             for (const char *q = k; *q; q++) {
                 if (*q == ' ' || *q == '\t') {
                     perr(err, errlen, fname, lineno, "缺 '=' 或 ':'");

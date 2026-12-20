@@ -195,12 +195,16 @@ int prim_spawn(char *const argv[], char *const envp[], const char *join_file,
 int prim_spawn_at(char *const argv[], char *const envp[], const char *join_file,
                   const char *wd, int out_mode, int *out_rd, pid_t *out_pid)
 {
-    const spawn_opts_t o = {
-        .wd = wd, .join_file = join_file, .out_mode = out_mode,
-        .uid = (uid_t)-1, .gid = (gid_t)-1,
-        .nice = SPAWN_INT_UNSET, .oom_adj = SPAWN_INT_UNSET,
-        .nofile_soft = -1, .nofile_hard = -1,
-    };
+    /* 必须从 spawn_opts_blank() 起步，不能用 { 指定字段 } 那种写法。
+     * 这条路径（stop script 走的正是它）原先自己列了 6 个哨兵，
+     * 加了 rl_soft/ioprio/log_uid 之后，没列到的字段是 0 —— 于是
+     * stop-command 里跑的任何程序都继承了 rlimit-core=0、data=0、AS=0，
+     * malloc 不到一页就死，而 init 只看到"停止脚本退得很快"。
+     * 症状和原因隔了三个模块，查出来全靠这里被读了一遍。 */
+    spawn_opts_t o = spawn_opts_blank();
+    o.wd        = wd;
+    o.join_file = join_file;
+    o.out_mode  = out_mode;
     return prim_spawn_opts(argv, envp, &o, out_rd, out_pid);
 }
 
