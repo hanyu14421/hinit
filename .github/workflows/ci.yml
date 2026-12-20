@@ -676,9 +676,14 @@ jobs:
           # （同一个 URL 本地是 200），而且 -f 会把状态码一起吃掉。改走 API
           # 拿 asset 的 api url，再带 Accept: octet-stream 跟随 302 到存储，
           # 并把 http 状态码打出来 —— 下次再红能直接看见是几。
+          # 带 token：匿名调 api.github.com 是 60 次/小时、按 IP 共享，
+          # 上一轮就是这么 403 的（curl: (22)），而 -f 把 body 一起吃了，
+          # 只剩一个 JSONDecodeError。公开 release 用 runner 的 token 读就够。
+          hdr="Authorization: Bearer ${GITHUB_TOKEN:-}"
           api="https://api.github.com/repos/ravindu644/Droidspaces-OSS/releases/tags/v7.6.0"
-          py='import json,sys;a=[x for x in json.load(sys.stdin)["assets"] if x["name"].endswith(".tar.gz")];print(a[0]["url"])'
-          aurl=$(curl -fsSL "$api" | python3 -c "$py")
+          py='import json,sys;d=json.load(sys.stdin);a=[x for x in d.get("assets",[]) if x["name"].endswith(".tar.gz")];print(a[0]["url"] if a else "")'
+          aurl=$(curl -sS -H "$hdr" "$api" | python3 -c "$py" || true)
+          test -n "$aurl" || { echo "::error::拿不到 asset url"; curl -sS -H "$hdr" "$api" | head -c 300; echo; exit 1; }
           echo "asset: $aurl"
           code=$(curl -sSL --retry 5 --retry-all-errors -H 'Accept: application/octet-stream' \
             -o ds.tar.gz -w '%{http_code}' "$aurl" || echo 000)
