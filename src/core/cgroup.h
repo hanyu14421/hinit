@@ -42,6 +42,14 @@ int  cgroup_probe(void);
  * 失败不致命：没有 cgroup 的服务仍然能跑，只是杀不干净孤儿。 */
 int  cgroup_open(char *path, size_t cap, const char *name);
 
+/* run-in-cgroup 用：只建，不清空。
+ *
+ * 和 cgroup_open 的全部区别就在这里，而这个区别是承重的：cgroup_open 会
+ * 把已存在的目录里所有人 kill 掉再重建（那是为"上次崩溃的残留"设计的）。
+ * 共享笼子里可能坐着别的服务，照那个流程走就是替别人做决定。
+ * 代价是：残留不会被清，所以调用方不能把共享笼子当隔离边界用。 */
+int  cgroup_open_shared(char *path, size_t cap, const char *name);
+
 /*
  * 配额：可选能力，不是前提。
  *

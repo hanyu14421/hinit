@@ -300,3 +300,21 @@ int cgroup_open(char *path, size_t cap, const char *name)
     if (mkdir(path, 0755) < 0) return -errno;
     return 0;
 }
+
+int cgroup_open_shared(char *path, size_t cap, const char *name)
+{
+    if (!path || !name || cap < CG_PATH_MAX) return -EINVAL;
+
+    const char *base = cgroup_base();
+    if (mkdir(base, 0755) < 0 && errno != EEXIST)
+        return -errno;
+
+    const int n = snprintf(path, cap, "%s/%s", base, name);
+    if (n < 0 || (size_t)n >= cap) return -ENAMETOOLONG;
+
+    /* 存在就复用，一个人都不动。这里不做 cgroup_open 那套"清空重建"：
+     * 共享笼子里的成员不归我们管，替别人杀进程是最坏的一种"顺手"。 */
+    if (mkdir(path, 0755) < 0 && errno != EEXIST)
+        return -errno;
+    return 0;
+}

@@ -685,6 +685,52 @@ jobs:
           test "$(stat -c %a /tmp/lk/svc.log)" = "640" \
             || { echo "::error::logfile-permissions 没生效"; exit 1; }
 
+      # run-in-cgroup：共享笼子的真路径需要能写的 /sys/fs/cgroup。
+      # 大多数 runner 是 ro 挂载，所以这条先探测、建不了就跳过并显式告警 ——
+      # "跳过"和"通过"必须能分开，否则这条测试等于不存在。
+      # 核心判据不是"进程进了笼子"，而是"停 A 不能杀掉同笼的 B"：
+      # 后者才是共享笼子和自动笼子的全部区别。
+      - name: run-in-cgroup 不能连带杀掉同笼的别的服务
+        run: |
+          if ! sudo mkdir -p /sys/fs/cgroup/hinit-probe 2>/dev/null; then
+            echo "::warning::/sys/fs/cgroup 不可写，run-in-cgroup 的真路径在这个 runner 上无法验证"
+            exit 0
+          fi
+          sudo rmdir /sys/fs/cgroup/hinit-probe
+
+          rm -rf /tmp/cg && mkdir -p /tmp/cg/etc/hinit.d
+          for n in a b; do
+            cat > /tmp/cg/etc/hinit.d/$n.conf <<EOS
+          type = process
+          command = /bin/sh -c "exec sleep 60"
+          run-in-cgroup = shared.slice
+          EOS
+          done
+          sudo env HINIT_DIR=/tmp/cg/etc/hinit.d HINIT_SOCK=/tmp/cg/h.sock \
+            HINIT_LOG_DIR=/tmp/cg/log ./build/hinit --container > /tmp/cg/h.out 2>&1 &
+          HPID=$!
+          sleep 1.5
+          sudo ./build/hinitctl status a > /tmp/cg/a.json 2>&1 || true
+          cat /tmp/cg/a.json
+          grep -q '"iso":"cgroup-shared"' /tmp/cg/a.json \
+            || { echo "::error::共享笼子没有如实报成 cgroup-shared —— 会让人以为它是隔离边界"; sudo kill $HPID; exit 1; }
+          sudo ./build/hinitctl status b > /tmp/cg/b.json 2>&1 || true
+          APID=$(python3 -c "import json;d=json.load(open('/tmp/cg/a.json'));print([s['pid'] for s in d['svc'] if s['name']=='a'][0])")
+          BPID=$(python3 -c "import json;d=json.load(open('/tmp/cg/b.json'));print([s['pid'] for s in d['svc'] if s['name']=='b'][0])")
+          test -n "$APID" && test -n "$BPID" \
+            || { echo "::error::两个服务没都起来，ap=$APID bp=$BPID"; sudo kill $HPID; exit 1; }
+          echo "a=$APID b=$BPID"
+          sudo ./build/hinitctl stop a || true
+          sleep 1.5
+          if sudo kill -0 "$BPID" 2>/dev/null; then
+            echo "同笼的 b 还活着（对）"
+          else
+            echo "::error::停 a 把同笼的 b 也杀了 —— 共享笼子被当成自己的边界用了"
+            sudo kill $HPID; exit 1
+          fi
+          sudo kill $HPID 2>/dev/null || true
+          cat /tmp/cg/h.out
+
       # ready-notification：dinit 用管道，不是 NOTIFY_SOCKET。核心判据不是
       # "最后起来了"，而是"没收到字节之前不能算起来" —— 一个只测最终态的
       # 测试在实现退化成"exec 成功即 UP"时照样通过，等于什么都没测。

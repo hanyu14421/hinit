@@ -267,7 +267,6 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 
 | 键 | 卡在哪 |
 |---|---|
-| `run-in-cgroup` | 和现在的语义冲突：hinit 默认给每个服务自动建笼子，配了这个就不该自动建（笼子由配置指定）。两种模式要同时存在，得先想清楚"配了但笼子不存在"怎么办 |
 | console 整块：`runs-on-console` `starts-on-console` `shares-console` `starts-rwfs` `inittab-id` `inittab-line` | 缺这一块就当不了真机 init（getty 起不来），只能当服务管理器。工作量和上面两档不是一个量级：需要 console 仲裁（谁当前持有 vt）、信号转发、hangup 处理 |
 
 **不做，理由是代价大于收益**：
@@ -290,6 +289,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | 依赖键名 + 分隔符 | `depends-on` `depends-ms` `waits-for` `after` `before` `chain-to` `prepared-by` 全对，等号和冒号都认，`.d` 目录形式也对 |
 | `command` / `stop-command` / `working-dir` / `env-file` / `smooth-recovery` / `pid-file` | 一致 |
 | `restart` / `term-signal` / `oom-score-adj` / `restart-limit-count` / `nice` | 取值与格式已按 dinit 补齐（见 A1、B 级） |
+| `run-in-cgroup` | 已实现，但**语义是降级**：进了共享笼子之后它就不再是隔离边界（笼子里可能坐着别人），所以停止时不整笼杀、不删目录、不改限额，`iso` 如实报 `cgroup-shared`。日志在进入时打一行 `joining shared cgroup ... (not an isolation boundary)` |
 | `ready-notification` | 已实现，`pipefd:N` / `pipevar:NAME` 都支持。`process` 型在收到字节前停在 STARTING，`start-timeout` 从这一刻算；不配 `start-timeout` 就是一直等（dinit 口径，不偷偷给默认值） |
 | `rlimit-core/data/addrspace` `no-new-privs` `ioprio` | 已实现。`rlimit-*` 接受 `soft[:hard]` 和 `unlimited`；`ioprio` 四档 `none/idle/realtime:PRIO/best-effort:PRIO` |
 | `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现。`log-type = pipe` 明确报错（不静默降级） |

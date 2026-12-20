@@ -341,6 +341,8 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->log_mode         = 0644;
     s->log_uid          = (uid_t)-1;
     s->log_gid          = (gid_t)-1;
+    s->cg_name[0]       = '\0';
+    s->cg_shared        = 0;
     s->ready_kind       = READY_NONE;
     s->ready_fd         = -1;
     s->ready_r          = -1;
@@ -940,6 +942,20 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             if (is_uid) s->log_uid = u;
             else        s->log_gid = g;
+
+        } else if (!strcmp(k, "run-in-cgroup")) {
+            /* 共享笼子的名字，只允许 cgroup 名字符。
+             * 带 '/' 就是路径了 —— 那等于让配置决定写到哪个层级，
+             * 而 cgroup 的层级是"谁建的谁负责"，不该由服务配置越权。 */
+            const size_t ln = strlen(v);
+            if (ln == 0 || ln >= sizeof s->cg_name ||
+                strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") != ln ||
+                strstr(v, "..")) {
+                perr(err, errlen, fname, lineno,
+                     "run-in-cgroup 的名字只能用字母数字和 _.:-，得到 '%s'", v);
+                return -EINVAL;
+            }
+            (void)snprintf(s->cg_name, sizeof s->cg_name, "%s", v);
 
         } else if (!strcmp(k, "ready-notification")) {
             /* pipefd:N | pipevar:NAME。dinit 用管道，不是 sd_notify 的

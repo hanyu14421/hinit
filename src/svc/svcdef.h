@@ -167,6 +167,15 @@ typedef struct service {
     char        out_buf[256];         /* 行缓冲：凑满一行才写，半行不落盘 */
     size_t      out_len;
 
+    /* run-in-cgroup：跑在指定的共享笼子里，不自己建。
+     * 空串 = 没有（自动建一个服务名的笼子）。
+     * 共享笼子**不是隔离边界**：里面可能坐着别的服务的进程，所以
+     * 停止时不能整笼杀、不能删目录、不能改限额。这几个"不能"合起来
+     * 就是"这个服务的隔离退回进程组"，status 的 iso 会如实写成
+     * cgroup-shared —— 有一个共享笼子，但没有它带来的隔离。 */
+    char        cg_name[64];
+    int         cg_shared;
+
     /* ---- 就绪通知 ----
      * dinit 的 ready-notification：进程把管道写端拿到手，写一个字节表示
      * "我准备好了"。在这之前状态停在 STARTING —— 这是 process 型唯一的

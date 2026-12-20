@@ -262,6 +262,22 @@ static void t_limits_keys(void)
                  "ready-notification = pipevar:A=B\n", err, sizeof err) < 0);
     OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\n"
                  "ready-notification = notify\n", err, sizeof err) < 0);
+
+    /* run-in-cgroup：名字，不是路径 */
+    OK(cfg_parse(&cfg, 0, "g", pre, err, sizeof err) == 0);
+    OK(cfg.svcs[0].cg_name[0] == '\0' && cfg.svcs[0].cg_shared == 0);
+
+    OK(cfg_parse(&cfg, 0, "g", "type = process\ncommand = /bin/t\n"
+                 "run-in-cgroup = web.slice\n", err, sizeof err) == 0);
+    OK(!strcmp(cfg.svcs[0].cg_name, "web.slice"));
+
+    /* 带斜杠就是路径了：笼子写在哪一层不该由服务配置决定 */
+    OK(cfg_parse(&cfg, 0, "g", "type = process\ncommand = /bin/t\n"
+                 "run-in-cgroup = a/b\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "g", "type = process\ncommand = /bin/t\n"
+                 "run-in-cgroup = ..\n", err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "g", "type = process\ncommand = /bin/t\n"
+                 "run-in-cgroup =\n", err, sizeof err) < 0);
 }
 
 static void t_duration(void)

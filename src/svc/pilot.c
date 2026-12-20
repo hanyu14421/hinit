@@ -55,10 +55,20 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     join[0] = '\0';
     s->cg_ok = 0;
     s->cg_used = 0;
-    if (cgroup_probe() && cgroup_open(s->cg_path, sizeof s->cg_path, s->name) == 0) {
-        s->cg_ok = 1;
+    const int shared = (s->cg_name[0] != '\0');
+    const int cg_r = !cgroup_probe() ? -1
+                   : shared ? cgroup_open_shared(s->cg_path, sizeof s->cg_path, s->cg_name)
+                            : cgroup_open(s->cg_path, sizeof s->cg_path, s->name);
+    if (cg_r == 0) {
+        s->cg_shared = shared;
         s->cg_used = 1;
+        /* 共享笼子只当记账，不当边界 —— cg_ok 是"这个笼子归我，可以整笼
+         * 杀、可以删、可以改限额"的意思，共享的一概不成立。
+         * 置 0 之后 pilot_alive_in / settle_group / pilot_kill_hard
+         * 全部自动退回进程组，不需要每一处再判一次 s->cg_shared。 */
+        s->cg_ok = shared ? 0 : 1;
         if (cgroup_procs_path(join, sizeof join, s->cg_path) < 0) join[0] = '\0';
+        if (shared) svc_log(s, "joining shared cgroup %s (not an isolation boundary)", s->cg_name);
     } else if (!s->cg_warned) {
         /* C5：降级必须留痕，且只说一次（重启循环里不刷屏）。
          * 没有笼子时靠进程组，杀得掉同组后代，杀不掉自己 setsid 的孙子。 */
@@ -71,6 +81,12 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     /* 配额跟着笼子走：没有笼子就没有"这个服务的全部后代"这个集合，
      * 限额无从谈起。写了却没生效必须留痕 —— 静默不生效比直接报错更糟，
      * 因为它会让人以为"限住了"。 */
+    if (s->cg_shared && (s->pids_limit || s->cpus > 0) && !s->quota_warned) {
+        /* 改共享笼子的限额 = 改同笼所有人的限额。不做，且要说出来 ——
+         * 静默跳过会让人以为"配了 pids-limit，限住了"。 */
+        svc_log(s, "配额跳过：run-in-cgroup 是共享笼子，改限额会连带改别人");
+        s->quota_warned = 1;
+    }
     if (s->cg_ok && (s->pids_limit || s->cpus > 0)) {
         int got = 0;
         cgroup_enable_limits(s->cg_path);
@@ -364,6 +380,7 @@ static const char *iso_tail(const service_t *s)
 {
     /* 用 cg_used 而不是 cg_ok：日志写在停止之后，那时笼子已经拆了。
      * 拿 cg_ok 判断会把每次 cgroup 停止都说成降级。 */
+    if (s->cg_shared) return " [cgroup-shared: leftovers left alone]";
     return s->cg_used ? "" : " [pgroup: setsid children may survive]";
 }
 

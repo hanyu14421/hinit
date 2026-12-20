@@ -196,6 +196,9 @@ static void limits_str(const service_t *s, char *buf, size_t cap)
 static const char *iso_name(const service_t *s)
 {
     /* 运行中用 cg_ok，停下之后用 cg_used —— 见 svcdef.h 的说明 */
+    /* 共享笼子单独一档：有笼子这个事实要说，没有隔离这个事实更要说。
+     * 都写成 cgroup 等于宣称了一件没发生的事。 */
+    if (s->cg_shared) return "cgroup-shared";
     if (s->cg_ok || s->cg_used) return "cgroup";
     if (s->pgid > 0) return "pgroup";
     return "none";
