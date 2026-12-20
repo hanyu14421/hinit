@@ -107,6 +107,24 @@ static void reap_until_quiet(int max_ms)
 
 NORETURN static void boot_late(int cmd)
 {
+    /* 安全底线，不是防御性编程：这个函数里每一件事都只有 child_reaper
+     * 才做得。
+     *
+     * child_reaper 的唯一可靠判据就是 getpid() == 1 —— 在自己的 pid
+     * namespace 里，1 号必然是 child_reaper。chroot 没有 pid namespace，
+     * 里面根本没有 1 号；unshare -p 之后 fork 出来的普通进程也不是。
+     * 这种身份下：
+     *   prim_kill(-1, ...)   在宿主 namespace 里是杀掉宿主所有进程
+     *   prim_umount_all()    卸的是宿主的挂载
+     *   reboot(2)            -EPERM，或者留下遗嘱杀掉宿主 init
+     * 所以宁可这里直接退出，也绝不往下走一步。 */
+    if (getpid() != 1) {
+        fprintf(stderr,
+                "[init] fatal: boot_late 被非 child_reaper 调用（pid=%d）。"
+                "chroot / 非 init 位置不能执行关机流程\n", (int)getpid());
+        _exit(2);
+    }
+
     /* 容器判断必须放在任何 umount 之前。in_child_pidns() 读的是
      * /proc/self/status，而下面的 prim_umount_all() 连 /proc 一起卸
      * （它只放过 / 一个挂载点），卸完再读就是 fopen 失败、返回 0，

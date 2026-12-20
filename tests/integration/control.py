@@ -10,6 +10,7 @@ g_conns 那次事故就是活例子 —— 静态数组 BSS 清零给出 fd == 0
 覆盖：连续请求、分段请求、静默连接超时、连接表满载，以及 fd 0 是否还在。
 """
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -258,6 +259,34 @@ try:
     p3.wait(timeout=10)
 except subprocess.TimeoutExpired:
     p3.kill()
+
+# 9) --container：chroot 这类"有文件隔离、没有 pid namespace"的环境专用入口。
+#    它和 --user 的差别只有配置目录 / socket / SIGHUP 语义，最大的共同点是
+#    从不做宿主级动作（没有 mount、umount、kill(-1)、reboot）。这里验两件事：
+#    能起来，以及 SIGHUP 走 reload 而不是退出 —— 后者正是 is_user 的标志位。
+ccfg = tempfile.mkdtemp(prefix="hinit-cc-")
+with open(os.path.join(ccfg, "z.conf"), "w") as f:
+    f.write('type = process\nrestart = never\ncommand = /bin/sleep 30\n')
+csock = os.path.join(ccfg, "h.sock")
+env5 = dict(os.environ, HINIT_DIR=ccfg, HINIT_CTL_PATH=csock,
+            HINIT_LOG_DIR=os.path.join(ccfg, "log"), HINIT_NO_CGROUP="1")
+p5 = subprocess.Popen([HINIT, "--container"], env=env5,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      start_new_session=True)
+for _ in range(200):
+    if os.path.exists(csock):
+        break
+    time.sleep(0.02)
+time.sleep(0.4)
+ok(p5.poll() is None, "--container 能起来")
+p5.send_signal(signal.SIGHUP)
+time.sleep(0.6)
+ok(p5.poll() is None, "--container 收到 SIGHUP 走 reload，不该退出（is_user 必须为 0）")
+p5.terminate()
+try:
+    p5.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p5.kill()
 
 print("integration/control: %d failed" % fails)
 sys.exit(1 if fails else 0)

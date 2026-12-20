@@ -27,6 +27,12 @@ int main(int argc, char **argv)
     if (argc > 1 && (!strcmp(argv[1], "--user") || strcmp(argv[1], "-u") == 0))
         return user_main();
 
+    /* --container：有文件系统隔离、但没有 pid namespace 的环境（chroot），
+     * 里面不存在 1 号进程，所以 hinit 不可能是 child_reaper。给它一个显式
+     * 入口，而不是让它去猜 —— 猜错的代价是 prim_kill(-1) 杀掉宿主全部进程。 */
+    if (argc > 1 && !strcmp(argv[1], "--container"))
+        return container_main();
+
     if (getpid() == 1)
         return init_main();
 
