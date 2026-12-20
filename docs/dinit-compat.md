@@ -261,16 +261,26 @@ cgroup 或 `run-in-cgroup` 处理这种情况，hinit 在无 cgroup 时是明确
 pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fork 前就注册，
 成本远超收益 —— 用户态 init 在容器里本来就该让容器 runtime 的 cgroup 兜底。
 
-### C3. hinit 没有的键（按是否计划做区分）
+### C3. hinit 没有的键（按为什么没有分）
 
-明确不做（沙箱族，见 README）：
-`no-new-privs`、`capabilities`、`securebits`、`rlimit-core/data/addrspace`、
-`ioprio`（待定）
+**打算做，还没做**（都属于兼容缺口，不是设计取舍）：
 
-功能缺口（属于兼容面）：
-`always-chain`、`skippable`、`starts-on-console`、`runs-on-console`、
-`shares-console`、`ready-notification`、`pass-cs-fd`、`run-in-cgroup`、
-`log-type`/`logfile`、`load-options`
+| 键 | 卡在哪 |
+|---|---|
+| `ready-notification` | 要动状态机：`process` 型在收到就绪信号前必须停在 STARTING，`start-timeout` 从这一刻开始算。这是它和其余键的区别 —— 其余都是"exec 前设一下"，它是唯一的时序键 |
+| `run-in-cgroup` | 和现在的语义冲突：hinit 默认给每个服务自动建笼子，配了这个就不该自动建（笼子由配置指定）。两种模式要同时存在，得先想清楚"配了但笼子不存在"怎么办 |
+| console 整块：`runs-on-console` `starts-on-console` `shares-console` `starts-rwfs` `inittab-id` `inittab-line` | 缺这一块就当不了真机 init（getty 起不来），只能当服务管理器。工作量和上面两档不是一个量级：需要 console 仲裁（谁当前持有 vt）、信号转发、hangup 处理 |
+
+**不做，理由是代价大于收益**：
+
+| 键 | 为什么不做 |
+|---|---|
+| `pass-cs-fd` | 等于放弃自建 NDJSON 控制协议，改成继承 dinit 的 fd。控制协议是 hinit 自己的边界，不为了兼容让出去 |
+| `capabilities` | dinit 用的是 IAB 三向量（`cap_iab_set_proc`），不是老的 permitted/effective/inheritable。它和 `no-new-privs` 的交互要逐向量验证 —— 而 no-new-privs 一旦置位，IAB 的提升路径就废了，两个键放一起的语义得先定义清楚 |
+| `securebits` `no-setuid-fixup` `unmask-intr` `signal-process-only` `kill-all-on-start` `start-interruptible` `skippable` | 都是对特定极端场景的细调（信号屏蔽、setuid 修正、重启可打断）。hinit 的 restart 走的是"失败就按 restart 策略办"，没有"可跳过"这个概念，加进来是先加概念再加键 |
+| `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
+| `consumer-of` `log-buffer-size` | 那是 dinit 的"日志服务消费别的服务的管道"模型。hinit 的 `log-type = pipe` 因此**明确报错**（`还没实现`），而不是静默降级成 buffer |
+| `always-chain` | hinit 把 `chain-to` 提到系统级并在 `boot_late()` 前无条件执行，行为已经等价，没有单独的服务级开关可说 |
 
 ## 已经对上的
 
@@ -281,6 +291,8 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | 依赖键名 + 分隔符 | `depends-on` `depends-ms` `waits-for` `after` `before` `chain-to` `prepared-by` 全对，等号和冒号都认，`.d` 目录形式也对 |
 | `command` / `stop-command` / `working-dir` / `env-file` / `smooth-recovery` / `pid-file` | 一致 |
 | `restart` / `term-signal` / `oom-score-adj` / `restart-limit-count` / `nice` | 取值与格式已按 dinit 补齐（见 A1、B 级） |
+| `rlimit-core/data/addrspace` `no-new-privs` `ioprio` | 已实现。`rlimit-*` 接受 `soft[:hard]` 和 `unlimited`；`ioprio` 四档 `none/idle/realtime:PRIO/best-effort:PRIO` |
+| `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现。`log-type = pipe` 明确报错（不静默降级） |
 
 ## 时间口径已定
 
