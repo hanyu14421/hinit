@@ -754,6 +754,13 @@ jobs:
           test "$first" -ge 1 \
             || { echo "::error::hinit 作为容器 PID 1 没跑起来（/booted 是空的）"; sudo droidspaces --name=hinit-t info || true; exit 1; }
 
+      - name: what does NSpid look like from inside
+        run: |
+          # in_child_pidns() 靠 NSpid 的数字块数判断，先把它原样打出来 ——
+          # 上一轮它返回 0，导致容器里的 poweroff 分支根本没进。
+          sudo droidspaces --name=hinit-t run /bin/sh -c "grep NSpid /proc/self/status" || true
+          sudo cat rootfs/container-diag 2>/dev/null || echo "<没有 /container-diag>"
+
       - name: reboot inside the container really reboots
         run: |
           set -eu

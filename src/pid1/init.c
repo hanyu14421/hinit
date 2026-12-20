@@ -112,6 +112,15 @@ NORETURN static void boot_late(int cmd)
      * 这个顺序错了一次，CI 是绿的。 */
     const int in_container = in_child_pidns();
 
+    /* 容器里 init 的退出码和 stderr 外面都看不见，把判定依据先落盘：
+     * 这一条出过错（返回 0 导致容器分支整个没执行），没有它只能靠猜。 */
+    {
+        char diag[160];
+        snprintf(diag, sizeof diag, "in_container=%d cmd=0x%x\n", in_container, cmd);
+        if (prim_write_str("/container-diag", diag) < 0)
+            fprintf(stderr, "[init] warn: 写 /container-diag 失败（%s）\n", strerror(errno));
+    }
+
     const int before = count_procs();
 
     /* 孤儿兜底：只有 PID 1 能这么干（内核排除自己）。
