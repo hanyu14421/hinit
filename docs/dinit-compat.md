@@ -9,92 +9,146 @@
 （dinit 是秒，hinit 当时按毫秒实现，`stop-timeout = 10` 得到 10 毫秒）。
 现在每条差异都能指到上游的行。
 
+图例：**已修** = 代码已改并有测试钉住；**未做** = 仍是不兼容；
+**不成立** = 原先判断错了，上游和 hinit 其实一致。
+
 ## A 级：dinit 的配置文件在 hinit 上直接用不了
 
-### A1. `restart` 的取值零交集
+### A1. `restart` 的取值零交集 —— 已修
 
 ```
 dinit:  restart = {yes | true | on-failure | no | false}
 hinit:  restart = never | on-fail | always
 ```
 
-一个取值都不重叠。实测把 dinit 风格的服务文件喂给 hinit：
+一个取值都不重叠。修复前实测把 dinit 风格的服务文件喂给 hinit：
 
 ```
 $ hinit --user
 [hinit] fatal: web.conf:3: restart 只接受 never|on-fail|always，得到 'yes'
 ```
 
-第 3 行就停了。而且 hinit 的 `tests/test_config.c` 把 `restart = yes` 当作
+第 3 行就停了。而且 hinit 的 `tests/test_config.c` 当时把 `restart = yes` 当作
 "非法值"来断言 —— 那条测试正在锁死这个不兼容。
 
-dinit 的默认值取决于编译期 `DEFAULT_AUTO_RESTART`（`yes` / `on-failure` / `no`）。
+**已修**：两套取值全认（`never|no|false` / `on-fail|on-failure` /
+`always|yes|true`），`tests/test_syntax.c` 的 `t_dinit_values` 逐条钉住映射，
+非法值（`maybe`）仍然报错。dinit 的默认值取决于编译期 `DEFAULT_AUTO_RESTART`，
+hinit 的默认仍是 `never`。
 
-### A2. 依赖键的分隔符
+### A2. 依赖键的分隔符 —— 不成立
 
-dinit 的依赖族用**冒号**，别的键用等号，两种写法解析器都认：
+这条原先是判断错误，留在这里是因为错法值得记。
+
+当时的推理：manpage 写的是 `\fBdepends\-on\fR: \fIservice-name\fR`（冒号），
+hinit 的文档里都是 `depends-on = db`（等号），于是断定 hinit 只认等号、
+dinit 配置第一行依赖就会被拒。
+
+实际 `src/svc/svcdef.c` 里的切分是：
+
+```c
+char *eq = k + strcspn(k, "=:");
+```
+
+`=` 和 `:` 从第一版就都认，错误文案本身写的就是"缺 '=' 或 ':'"。实测：
 
 ```
-depends-ms: tty1          # 上游 doc/linux/services/boot 原文
-waits-for.d: boot.d
-depends-on = service1     # 上游 igr-tests 里也这么写
+$ cat web.conf
+type = process
+command = /bin/sleep 5
+depends-ms: db
+
+[hinit] 用户实例：2 个服务
+[db] up       desired=up restarts=0 pid=0  up (internal)
+[web] up       desired=up restarts=0 pid=10673  started
 ```
 
-hinit 只认 `=`。`depends-ms: db` 会走到"缺 '='"分支，整份配置拒绝加载。
+冒号和等号都能用，`depends-ms: db` 正常工作。
 
-### A3. 时间单位：秒 vs 毫秒
+**教训**：从文档的排版推断实现行为，和从 README 推断代码一样不可靠。要断言
+"hinit 不认 X"，得去 `svcdef.c` 的解析器里看一眼，或者跑一次。
 
-| 键 | dinit | hinit | 差 |
+### A3. 时间单位：秒 vs 毫秒 —— 已修
+
+| 键 | dinit | hinit（修前） | hinit（现在） |
 |---|---|---|---|
-| `stop-timeout` | 秒，默认 **10** | 毫秒，默认 **3000** | `stop-timeout = 10` 是 10 **毫秒** |
-| `start-timeout` | 秒，默认 **60** | 毫秒，默认 **60000** | 数值一样，语义差 1000 倍 |
-| `restart-delay` | 秒，默认 **0.2** | 毫秒，默认 **0** | 单位 + 默认值都不同 |
+| `stop-timeout` | 秒，默认 **10** | 毫秒，默认 3000 | 秒，默认 **10** |
+| `start-timeout` | 秒，默认 **60** | 毫秒，默认 60000 | 秒，默认 **60** |
+| `restart-delay` | 秒，默认 **0.2** | 毫秒，默认 0 | 秒，默认 **0.2** |
 
 默认值来自 `configs/mconfig.Linux` 的 `DEFAULT_START_TIMEOUT=60`、
 `DEFAULT_STOP_TIMEOUT=10`。
 
-`stop-timeout = 10` 在 hinit 下意味着"发出停止信号 10 毫秒后 SIGKILL"，
-日志上只会显示"停得很干净"，实际每次都没优雅退出过。
+修复前 `stop-timeout = 10` 意味着"发出停止信号 10 毫秒后 SIGKILL"，日志上只会
+显示"停得很干净"，实际每次都没优雅退出过。
 
-`lex_ms()` 现在认 `10s` 后缀，所以 dinit 配置可以靠写单位绕过去 —— 但**裸数字
-的默认口径和 dinit 正相反**，这是要单独定的决定。
+**已修**：`lex_ms()` 改名 `lex_duration()`，**裸数字按秒**，认 `ms` / `s` / `m`
+后缀和小数。三个默认值从 `pilot.c` 的三目表达式（`s->stop_timeout_ms ?
+s->stop_timeout_ms : 3000`）挪回 `svcdef.c` 的默认值区 —— 配置层看不见的默认值
+等于没有默认值。
 
-### A4. dinit 支持小数秒
+写毫秒要带后缀：`stop-timeout = 500ms`。
 
-`restart-delay = 0.2`、`start-timeout = 1.5` 是合法写法。hinit 的 `lex_ms()`
-只接受整数。
+### A4. dinit 支持小数秒 —— 已修
+
+`restart-delay = 0.2`、`start-timeout = 1.5` 是合法写法。修复前 `lex_ms()`
+只接受整数（`strtoull`），`0.2` 报"不是非负整数"。
+
+**已修**：`strtod` + 向上取整到毫秒。`0.0005s` 得 1ms 而不是 0 —— 0 在 hinit
+里是"不限"，那是个语义陷阱。
 
 ## B 级：键名和值格式不同
 
-| 项 | dinit | hinit |
-|---|---|---|
-| 重启上限 | `restart-limit-count`，默认 **3** | `restart-max`，默认 **0**（不限） |
-| 重启窗口 | `restart-limit-interval`，默认 **10 秒** | **没有** |
-| 终止信号 | `term-signal = TERM`（无 `SIG` 前缀），还有 `none` | `term-signal = SIGTERM` |
-| OOM 调整 | `oom-score-adj` | `oom-adj` |
-| `nice` 越界 | 钳制到系统范围，**不报错** | 报错拒绝 |
+| 项 | dinit | hinit | 状态 |
+|---|---|---|---|
+| 重启上限 | `restart-limit-count`，默认 **3** | `restart-max`，默认 0（不限） | 键名**已修**（别名）；默认值和窗口未做 |
+| 重启窗口 | `restart-limit-interval`，默认 **10 秒** | **没有** | 未做 |
+| 终止信号 | `term-signal = TERM`（无 `SIG` 前缀），还有 `none` | 只有 `SIGTERM` 形式 | **已修** |
+| OOM 调整 | `oom-score-adj` | `oom-adj` | **已修**（别名） |
+| `nice` 越界 | 钳制到系统范围，**不报错** | 报错拒绝 | **已修** |
 
 `restart-max` 和 `restart-limit-count` 不只是名字不同：dinit 限的是**一个时间
 窗口内的重启次数**（默认 10 秒内 3 次），hinit 限的是**连续次数**，没有窗口。
 一个每 11 秒崩一次、每次都重启的服务，在 dinit 下永远不受限，在 hinit 下
 `restart-max = 3` 会把它停掉。
 
+键名别名已经认了，但**窗口语义还没实现** —— 现在 `restart-limit-count = 3`
+的效果仍然是"连续 3 次"。这是 B 级里唯一还开着的一条。
+
+`term-signal` 修复后带不带 `SIG` 前缀都认，`none` 表示一个信号都不发
+（`s->term_sig = -1`，`pilot_stop` 直接进超时等 SIGKILL）。`none` 不能用 0 表示
+—— 0 是"没配 → 默认 SIGTERM"，两者混在一起会让 `none` 悄悄变回 SIGTERM。
+
+`nice` 越界现在是钳制：`nice = 25` 得 19，不报错。报错会拒掉一份本来能跑的
+配置。
+
 ## C 级：语义差异
 
-### C1. `run-as` 用名字时，附加组该给还是该清
+### C1. `run-as` 用名字时，附加组该给还是该清 —— 已修
 
 ```
 dinit:  名字 → group 设为主组，附加组按 group 数据库初始化（initgroups）
         数字 → group 保持不变，所有附加组丢弃
-hinit:  不管名字还是数字，一律 setgroups(0, NULL) 清空
+hinit:  修前不管名字还是数字，一律 setgroups(0, NULL) 清空
 ```
 
-hinit 的做法是"安全优先"（避免留在 root 的附加组里），但把服务该有的组也一起
-丢了：`run-as = postgres` 的服务拿不到 postgres 的附加组，读写组可写文件会失败。
+hinit 原来的做法"安全优先"（避免留在 root 的附加组里）没错，但把服务该有的组
+也一起丢了：`run-as = postgres` 的服务拿不到 postgres 的附加组，读写组可写
+文件会失败。
 
-正确做法是 `initgroups(name, gid)` —— 既不继承 root 的组，又给服务它自己的。
+**已修**：写名字走 `initgroups`，写数字仍 `setgroups(0, NULL)`。`service_t`
+里多存一份 `run_user`（用户名），空串 = 写的是数字或不写 —— 没有名字可查时
+不该去猜附加组。
 
-### C2. `start-timeout` 超时之后做什么
+静态构建不能调 `initgroups`（静态 glibc 要运行时 dlopen libnss_files.so，
+链接期 `-Wl,--fatal-warnings` 直接挡下来），所以 `#ifdef HINIT_USE_NSS` 分流：
+动态走 NSS，静态走 `fill_groups_local()` 自己读 `/etc/group`。两条路径对外
+行为必须一致，和 `lookup_user` 是同一个原则。
+
+NSS 路径下 `initgroups` 失败时退回"只有主组"（`setgroups(1, &gid)`），不报错：
+少给组服务会自己跑不起来，比 init 直接拒绝启动要好。
+
+### C2. `start-timeout` 超时之后做什么 —— 未做
 
 ```
 dinit:  向进程组发 SIGINT，进 stopping 状态，再受 stop-timeout 约束
@@ -103,6 +157,11 @@ hinit:  直接判 S_FAILED
 
 dinit 的路径给了服务一个"启动太慢，收手吧"的机会；hinit 直接宣布失败，
 服务进程还在跑，要靠后续 stop 兜。
+
+没做是因为它要动状态机：`W_START_EXPIRED: S_UP → S_FAILED` 这条边得改成
+先走 `S_STOPPING`，而 `S_STOPPING` 的退出条件是"进程没了"，不是"超时到了"。
+需要一个新理由（`W_START_EXPIRED` 在 `S_STOPPING` 下的语义）+ 一条新边，
+不是一行代码的事。
 
 ### C3. hinit 没有的键（按是否计划做区分）
 
@@ -121,17 +180,13 @@ dinit 的路径给了服务一个"启动太慢，收手吧"的机会；hinit 直
 |---|---|
 | `type` | dinit 五个：`process` `bgprocess` `scripted` `internal` `triggered`；hinit 全有，另有 `oneshot`（扩展） |
 | `socket-listen` + `socket-permissions/uid/gid` | 一致，且都用 systemd 的 `LISTEN_FDS`/`LISTEN_PID` 协议 |
-| 依赖键名 | `depends-on` `depends-ms` `waits-for` `after` `before` `chain-to` `prepared-by` 全对，`.d` 目录形式也对 |
+| 依赖键名 + 分隔符 | `depends-on` `depends-ms` `waits-for` `after` `before` `chain-to` `prepared-by` 全对，等号和冒号都认，`.d` 目录形式也对 |
 | `command` / `stop-command` / `working-dir` / `env-file` / `smooth-recovery` / `pid-file` | 一致 |
+| `restart` / `term-signal` / `oom-score-adj` / `restart-limit-count` / `nice` | 取值与格式已按 dinit 补齐（见 A1、B 级） |
 
-## 待定的一件事
+## 时间口径已定
 
-**裸数字的时间口径**。两个选项：
+裸数字是**秒**（dinit 口径），`ms` 后缀写毫秒，`s` / `m` 后缀可选，认小数。
 
-1. **保持毫秒**（现状 + `s` 后缀）。已有配置不动，但和 dinit 正相反，
-   迁移必须逐条改。
-2. **改成秒**（dinit 口径 + `ms` 后缀）。兼容面立刻正确，但所有现有配置
-   静默变成 1/1000 时长 —— 3000 变成 3000 秒，等于停止超时失效。
-
-hinit 还没有外部用户，第 2 个选项的代价只是改自己的测试和 README。
-拖得越久，第 2 个选项越贵。
+选它的代价是 hinit 自己那些按毫秒写的配置（`stop-timeout = 500`）会静默变成
+500 秒。hinit 还没有外部用户，代价只是改自己的测试和 README，越拖越贵。

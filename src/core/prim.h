@@ -43,6 +43,9 @@ typedef struct {
     int         out_mode;
     uid_t       uid;
     gid_t       gid;
+    /* run-as 用的是名字时填这里：有名字才去 initgroups 拿附加组，
+     * 纯数字的 uid 没有组信息可查。 */
+    const char *user_name;
     int         nice;
     int         oom_adj;       /* /proc/self/oom_score_adj，-1000..1000 */
     long        nofile_soft;   /* -1 = 不变 */

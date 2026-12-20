@@ -21,32 +21,37 @@ void lex_rtrim(char *s)
 }
 
 /* 十进制非负整数，全串必须被消费完。拒绝 "-1" 和 "12abc"。 */
-/* 时间长度：裸数字是毫秒，带单位才换算（ms / s / m）。
+/* 时间长度 → 毫秒。**裸数字是秒**（dinit 的口径），带单位才换。
  *
- * 为什么要认单位：dinit 的 stop-timeout 是**秒**，restart-delay 是**毫秒** ——
- * 同一个项目的两个时间键单位不同。照 dinit 文档写 `stop-timeout = 10`
- * 迁过来，得到的是 10 毫秒，服务还没收到 SIGTERM 结束就被 SIGKILL 了。
- * 那种事故不会报错，只会表现为"这些服务都停得很干净，但数据总丢一点"。
+ * 口径为什么站在 dinit 一边：hinit 的主线是补齐 dinit 兼容面，而 dinit 的
+ * start-timeout / stop-timeout / restart-delay / restart-limit-interval
+ * 全部是秒（stop 默认 10、start 默认 60、restart-delay 默认 0.2）。
+ * 之前按毫秒解释，照 dinit 文档写 `stop-timeout = 10` 得到的是 10 毫秒——
+ * 服务还没收到 SIGTERM 结束就被 SIGKILL，日志上只显示"停得很干净"。
  *
- * 裸数字保持毫秒：它是 hinit 内部唯一的单位，改成语义会让所有已有配置
- * 静默变成一千倍超时，那比现在更危险。歧义用"必须写单位"来消，不改默认。 */
-int lex_ms(const char *s, unsigned long long *out)
+ * 认小数：dinit 写 `restart-delay = 0.2`、`start-timeout = 1.5`。
+ * 认 ms / s / m 后缀，所以 hinit 自己那些毫秒配置写 `500ms` 就行。
+ *
+ * 返回向上取整到毫秒：0.0005s 不应该是 0（那等于"不限"）。
+ */
+int lex_duration(const char *s, unsigned long long *out)
 {
     if (*s == '\0' || *s == '-') return -1;
     char *end = NULL;
     errno = 0;
-    const unsigned long long v = strtoull(s, &end, 10);
+    const double v = strtod(s, &end);
     if (errno || end == s) return -1;
 
-    unsigned long long mul;
-    if (*end == '\0')              mul = 1;
-    else if (!strcmp(end, "ms"))    mul = 1;
-    else if (!strcmp(end, "s"))     mul = 1000;
-    else if (!strcmp(end, "m"))     mul = 60000;
+    double mul;
+    if (*end == '\0')              mul = 1000.0;      /* 秒，dinit 默认 */
+    else if (!strcmp(end, "ms"))    mul = 1.0;
+    else if (!strcmp(end, "s"))     mul = 1000.0;
+    else if (!strcmp(end, "m"))     mul = 60000.0;
     else return -1;
 
-    if (v > ULLONG_MAX / mul) return -1;
-    *out = v * mul;
+    const double ms = v * mul;
+    if (!(ms >= 0.0) || ms > 3.6e9) return -1;        /* NaN 也走这条 */
+    *out = (unsigned long long)(ms + 0.5);
     return 0;
 }
 

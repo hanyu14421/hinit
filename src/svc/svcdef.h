@@ -259,6 +259,10 @@ typedef struct service {
      * 而这两件事在审计时的分量完全不同。 */
     uid_t       run_uid;
     gid_t       run_gid;
+    /* run-as 写的是名字时留一份。dinit 用名字会走 initgroups（把用户该有的
+     * 附加组都给他），用纯数字则不动附加组；只记 uid/gid 的话这两条路
+     * 就没法区分了。空串 = 没配或写的是数字。 */
+    char        run_user[CFG_MAX_NAME];
     int         nice;              /* SPAWN_INT_UNSET = 不设 */
     int         oom_adj;           /* 同上 */
     long        nofile_soft;       /* -1 = 不设 */

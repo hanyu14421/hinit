@@ -93,7 +93,7 @@ hinit --user
 type = process
 command = /usr/bin/myserver --port 8080
 restart = on-fail
-restart-delay = 500
+restart-delay = 500ms
 ```
 
 ### 全部键
@@ -123,23 +123,25 @@ restart-delay = 500
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `restart` | `never` | `never` `on-fail` `always` |
-| `restart-delay` | `0` | 时长，见下 |
-| `restart-max` | `0` | 连续重启上限，0 = 不限 |
-| `stop-timeout` | `3000` | 时长，超时后 SIGKILL |
-| `start-timeout` | `60000` | 时长，仅 `oneshot`，0 = 不限 |
-| `term-signal` | `SIGTERM` | 停止信号，支持 `SIGTERM` `SIGINT` `SIGQUIT` `SIGHUP` `SIGUSR1` `SIGUSR2` `SIGKILL` |
+| `restart` | `never` | `never` `on-fail` `always`；也认 dinit 的 `no` `false` `on-failure` `yes` `true` |
+| `restart-delay` | `0.2` | 时长（秒，见下） |
+| `restart-max` / `restart-limit-count` | `0` | 连续重启上限，0 = 不限 |
+| `stop-timeout` | `10` | 时长（秒），超时后 SIGKILL |
+| `start-timeout` | `60` | 时长（秒），仅 `oneshot`，0 = 不限 |
+| `term-signal` | `TERM` | 停止信号，带不带 `SIG` 前缀都认；`none` = 一个信号都不发，等超时 |
 | `smooth-recovery` | `no` | `yes`：进程意外退出就地重拉，状态不变、依赖者不动 |
 
-**时长写法**：三个时间键都接受 `500`（毫秒）、`500ms`、`2s`、`1m`。
+**时长写法**：三个时间键都接受 `10`（秒）、`0.2`（小数秒）、`500ms`、`2s`、`1m`。
 
-裸数字是毫秒，这是 hinit 内部唯一的单位。**但 dinit 不是**：`stop-timeout` 在
-dinit 里是**秒**，`restart-delay` 是**毫秒**，同一个项目里两个键单位不同。
-照 dinit 文档写 `stop-timeout = 10` 迁过来，得到的是 10 毫秒 —— 服务还没来得及
-优雅退出就被 SIGKILL 了，而且日志上只会显示"停得很干净"。
+**裸数字是秒**，跟 dinit 一致（dinit 的 `stop-timeout` 默认 10、`start-timeout`
+默认 60、`restart-delay` 默认 0.2，全是秒）。写毫秒要带后缀：`500ms`。
 
-所以迁 dinit 配置时时间一律写单位（`10s`）。不改成"裸数字按秒"是因为那会让
-所有已有配置静默变成一千倍超时，比现在的歧义更危险。
+以前裸数字是毫秒，结果是照 dinit 文档写 `stop-timeout = 10` 得到 10 毫秒 ——
+服务还没来得及优雅退出就被 SIGKILL，日志上只显示"停得很干净"。默认值也一并对齐
+dinit：stop 3 秒 → 10 秒，restart-delay 0 → 0.2 秒。
+
+这条改动会让自己那些按毫秒写的旧配置静默变成 1/1000 时长（`500` 从 0.5 秒变成
+500 秒）。hinit 还没有外部用户，代价只是改测试和本文档。
 
 `smooth-recovery` 和 `restart` 不是一回事，是两种不同的承诺：
 
@@ -224,8 +226,8 @@ smooth-recovery 的服务不算重启（dinit 明确这一点），所以这一�
 | 键 | 说明 |
 |---|---|
 | `run-as` | `user[:group]`，名字或数字；解析后端见下表 |
-| `nice` | `-20`..`19`，负值要 `CAP_SYS_NICE` |
-| `oom-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
+| `nice` | `-20`..`19`，越界钳制不报错；负值要 `CAP_SYS_NICE` |
+| `oom-adj` / `oom-score-adj` | `-1000`..`1000`，写 `/proc/self/oom_score_adj` |
 | `rlimit-nofile` | `soft[:hard]`，只写一个则两者相同，`unlimited` 表示不限 |
 | `pid-file` | daemon 自己写的 pid 文件，`bgprocess` 用 |
 | `socket-listen` | 预开一个 AF_UNIX 监听 socket，路径写这里 |

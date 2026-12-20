@@ -33,7 +33,7 @@ static void t_min(void)
     OK(!strcmp(cfg.svcs[0].name, "true"));
     OK(cfg.svcs[0].type == ST_PROCESS);
     OK(cfg.svcs[0].restart == RS_NEVER);        /* 默认 */
-    OK(cfg.svcs[0].restart_delay_ms == 0);
+    OK(cfg.svcs[0].restart_delay_ms == 200);      /* dinit 默认 0.2s */
     OK(cfg.svcs[0].restart_max == 0);
     OK(cfg.svcs[0].argv != NULL);
     OK(!strcmp(cfg.svcs[0].argv[0], "/bin/true"));
@@ -50,9 +50,9 @@ static void t_full(void)
         "type = process\n"
         "command = /bin/sh -c \"echo tick; sleep 1; exit 0\"\n"
         "restart = always\n"
-        "restart-delay = 500\n"
+        "restart-delay = 500ms\n"
         "restart-max = 3\n"
-        "stop-timeout = 500\n";
+        "stop-timeout = 500ms\n";
     int r = cfg_parse(&cfg, 0, "tick", body, err, sizeof err);
     OK(r == 0);
     if (r < 0) { printf("      err=%s\n", err); return; }
@@ -125,11 +125,11 @@ static void t_errors(void)
     expect_err("缺 command", "type = process\n",                          "缺 command");
     expect_err("未知键",     "type = process\ncommand = /bin/t\nnope = 1\n", "未知键 'nope'");
     expect_err("type 非法",  "type = daemon\ncommand = /bin/t\n",         "只接受 process|oneshot");
-    expect_err("restart 非法", "type = process\ncommand = /bin/t\nrestart = yes\n", "只接受 never");
+    expect_err("restart 非法", "type = process\ncommand = /bin/t\nrestart = maybe\n", "只接受 never");
     expect_err("引号未闭合", "type = process\ncommand = /bin/sh -c \"oops\n", "引号未闭合");
     expect_err("缺等号",     "type process\n",                            "缺 '='");
     expect_err("负数",       "type = process\ncommand = /bin/t\nrestart-max = -1\n", "超范围");
-    expect_err("非数字",     "type = process\ncommand = /bin/t\nrestart-delay = 5x\n", "不是非负整数");
+    expect_err("非数字",     "type = process\ncommand = /bin/t\nrestart-delay = 5x\n", "不是时长");
     expect_err("空 command", "type = process\ncommand =   \n",            "command 为空");
 }
 
@@ -569,9 +569,13 @@ static void t_start_timeout(void)
                  err, sizeof err) == 0);
     OK(cfg.svcs[1].start_timeout_ms == 0);             /* 显式不限 */
 
+    /* 裸数字是秒（dinit 口径）：1234 是 1234 秒，不是 1234 毫秒 */
     OK(cfg_parse(&cfg, 2, "c", "type = oneshot\ncommand = /b\nstart-timeout = 1234\n",
                  err, sizeof err) == 0);
-    OK(cfg.svcs[2].start_timeout_ms == 1234);
+    OK(cfg.svcs[2].start_timeout_ms == 1234000);
+    OK(cfg_parse(&cfg, 2, "c", "type = oneshot\ncommand = /b\nstart-timeout = 1.5\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[2].start_timeout_ms == 1500);          /* dinit 写小数秒 */
 
     OK(cfg_parse(&cfg, 3, "d", "type = oneshot\ncommand = /b\nstart-timeout = 99999999\n",
                  err, sizeof err) == -EINVAL);          /* 越界 */
@@ -911,10 +915,14 @@ static void t_ids_and_limits(void)
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
                  "run-as = root:nosuchgroup_hinit_test\n", err, sizeof err) == -EINVAL);
 
+    /* nice 越界是钳制不是报错（dinit："clamped to the supported range"）。
+     * 报错会拒掉一份本来能跑的配置。 */
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
-                 "nice = 20\n", err, sizeof err) == -EINVAL);
+                 "nice = 20\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nice == 19);
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
-                 "nice = -21\n", err, sizeof err) == -EINVAL);
+                 "nice = -21\n", err, sizeof err) == 0);
+    OK(cfg.svcs[0].nice == -20);
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"
                  "oom-adj = 1001\n", err, sizeof err) == -EINVAL);
     OK(cfg_parse(&cfg, 0, "m", "type = process\ncommand = /bin/true\n"

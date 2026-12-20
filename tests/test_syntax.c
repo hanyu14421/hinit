@@ -4,6 +4,7 @@
  * 那边验"解析出来的结构体对不对"，这里验"哪些写法被接受、哪些必须报错"。
  * 词法是最容易静默出错的一层 —— "command = /bin/true # x" 曾经被
  * 当成三个参数，不报错也不生效，日志里什么都看不出来。 */
+#include <signal.h>
 #include "svc/svcdef.h"
 #include <errno.h>
 #include <stdio.h>
@@ -95,6 +96,57 @@ static void t_env_quoted(void)
  * restart-delay 是毫秒 —— 同一个项目的两个时间键单位不同。照 dinit 写
  * `stop-timeout = 10` 迁过来得到 10 毫秒，服务还没来得及优雅退出就被
  * SIGKILL。裸数字保持毫秒（hinit 内部唯一单位），歧义靠"必须写单位"消。 */
+/* 迁 dinit 配置最常撞的几处取值差异。每一条都是"照 dinit 文档写"必须能过。 */
+static void t_dinit_values(void)
+{
+    static config_t cfg;
+    char err[256] = "";
+    const char *pre = "type = process\ncommand = /bin/true\n";
+
+    struct { const char *v; restart_t want; } rs[] = {
+        { "yes", RS_ALWAYS }, { "true", RS_ALWAYS }, { "always", RS_ALWAYS },
+        { "on-failure", RS_ON_FAIL }, { "on-fail", RS_ON_FAIL },
+        { "no", RS_NEVER }, { "false", RS_NEVER }, { "never", RS_NEVER },
+    };
+    for (size_t i = 0; i < sizeof rs / sizeof rs[0]; i++) {
+        char b[256];
+        snprintf(b, sizeof b, "%srestart = %s\n", pre, rs[i].v);
+        OK(cfg_parse(&cfg, 0, "r", b, err, sizeof err) == 0);
+        OK(cfg.svcs[0].restart == rs[i].want);
+    }
+
+    /* term-signal：带不带 SIG 前缀都认，none 表示不发信号 */
+    OK(cfg_parse(&cfg, 0, "t", "type = process\ncommand = /bin/t\nterm-signal = HUP\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].term_sig == SIGHUP);
+    OK(cfg_parse(&cfg, 0, "t", "type = process\ncommand = /bin/t\nterm-signal = SIGTERM\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].term_sig == SIGTERM);
+    OK(cfg_parse(&cfg, 0, "t", "type = process\ncommand = /bin/t\nterm-signal = none\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].term_sig == -1);
+    OK(cfg_parse(&cfg, 0, "t", "type = process\ncommand = /bin/t\nterm-signal = BOGUS\n",
+                 err, sizeof err) == -EINVAL);
+
+    /* 键名别名 */
+    OK(cfg_parse(&cfg, 0, "a", "type = process\ncommand = /bin/t\noom-score-adj = -100\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].oom_adj == -100);
+    OK(cfg_parse(&cfg, 0, "a", "type = process\ncommand = /bin/t\nrestart-limit-count = 7\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].restart_max == 7);
+
+    /* run-as 写名字要留名字（initgroups 靠它），写数字不留 */
+    OK(cfg_parse(&cfg, 0, "u", "type = process\ncommand = /bin/t\nrun-as = root\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == 0);
+    OK(!strcmp(cfg.svcs[0].run_user, "root"));
+    OK(cfg_parse(&cfg, 0, "u", "type = process\ncommand = /bin/t\nrun-as = 0\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].run_uid == 0);
+    OK(cfg.svcs[0].run_user[0] == '\0');
+}
+
 static void t_duration(void)
 {
     static config_t cfg;
@@ -110,6 +162,19 @@ static void t_duration(void)
     OK(cfg.svcs[0].restart_delay_ms == 2000);
     OK(cfg.svcs[0].stop_timeout_ms == 1500);
     OK(cfg.svcs[0].start_timeout_ms == 60000);
+
+    /* 裸数字是秒 —— dinit 的口径，也是这次改判据的核心。
+     * 照 dinit 文档写 `stop-timeout = 10` 必须是 10 秒，不能是 10 毫秒。 */
+    OK(cfg_parse(&cfg, 0, "d4", "type = process\ncommand = /bin/t\nstop-timeout = 10\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].stop_timeout_ms == 10000);
+    OK(cfg_parse(&cfg, 0, "d5", "type = process\ncommand = /bin/t\nrestart-delay = 0.2\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].restart_delay_ms == 200);          /* 小数秒 */
+    /* 0.0005s 不能变成 0（那是"不限"），向上取整到 1ms */
+    OK(cfg_parse(&cfg, 0, "d6", "type = process\ncommand = /bin/t\nrestart-delay = 0.0005s\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].restart_delay_ms == 1);
 
     /* 未知单位必须报错，不能猜成毫秒 */
     OK(cfg_parse(&cfg, 0, "d2", "type = process\ncommand = /bin/t\nrestart-delay = 5h\n",
@@ -160,6 +225,7 @@ int main(void)
     t_inline_quote();
     t_env_quoted();
     t_duration();
+    t_dinit_values();
     t_name_suffix();
 
     printf("syntax: %d checks, %d failed\n", checks, fails);

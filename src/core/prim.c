@@ -17,6 +17,56 @@
 /* 子进程里落地身份与限额。返回 0 或 errno（返回原值，不取负 ——
  * 调用方拿到的是"errno 语义"，不是本项目的 -errno 约定，因为它只在
  * 子进程内部用，跨过 fork 之后没人关心约定）。 */
+#ifndef HINIT_USE_NSS
+/* 静态 / musl：initgroups 的替代。读 /etc/group，把 user 出现在成员表里的
+ * 那些组，连同主组 base，一起 setgroups。
+ *
+ * 为什么不用 initgroups：静态 glibc 的 initgroups 靠运行时 dlopen
+ * libnss_files.so，链接期 -Wl,--fatal-warnings 会直接挡下来，initramfs 里也没有
+ * 那个 .so。格式 name:passwd:gid:member1,member2，第 4 字段是逗号分隔。 */
+static int fill_groups_local(const char *user, gid_t base)
+{
+    enum { MAXG = 64 };
+    gid_t list[MAXG];
+    int n = 0;
+    list[n++] = base;
+
+    char buf[65536];
+    const int rc = prim_read_file("/etc/group", buf, sizeof buf);
+    if (rc > 0) {
+        for (char *p = buf; p && *p; ) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *next = nl ? nl + 1 : NULL;
+
+            char *f[4];
+            int nf = 0;
+            f[nf++] = p;
+            for (char *q = p; *q && nf < 4; q++)
+                if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+            if (nf >= 4) {
+                int hit = 0;
+                for (char *m = f[3]; m && *m; ) {
+                    char *c = strchr(m, ',');
+                    if (c) *c = '\0';
+                    if (!strcmp(m, user)) { hit = 1; break; }
+                    m = c ? c + 1 : NULL;
+                }
+                if (hit) {
+                    const gid_t g = (gid_t)strtoul(f[2], NULL, 10);
+                    int dup = 0;
+                    for (int i = 0; i < n; i++) if (list[i] == g) dup = 1;
+                    if (!dup && n < MAXG) list[n++] = g;
+                }
+            }
+            p = next;
+        }
+    }
+    return setgroups((size_t)n, list);
+}
+#endif
+
 static int child_limits(const spawn_opts_t *o)
 {
     if (o->nice != SPAWN_INT_UNSET &&
@@ -45,11 +95,36 @@ static int child_limits(const spawn_opts_t *o)
      * 清附加组不能省：只 setuid 的话，进程还留在 root 的组里，
      * 组可读的配置文件照样能改 —— 降权降了个寂寞。 */
     if (o->uid != (uid_t)-1 || o->gid != (gid_t)-1) {
-        /* 只要动了身份就清附加组，哪怕只给了 uid 没给 gid。
-         * 只 setuid 不清组，进程还留在 root 的附加组里，
-         * 组可读的文件照样能改 —— 这叫半降权，比不降更危险，
-         * 因为配置上看起来已经降了。 */
-        if (setgroups(0, NULL) < 0) return errno;
+        /* 这里必须分两条路，混成一条就会错一边：
+         *
+         *   写名字（run-as = postgres）→ initgroups。服务需要它该有的附加组，
+         *     否则 /var/lib/postgresql、/var/log/nginx 这类目录进不去。
+         *     以前一律 setgroups(0)，安全上更严但服务真跑不起来。
+         *
+         *   写数字（run-as = 1000）→ setgroups(0)。没有名字可查，不能猜。
+         *
+         * 两条路都不保留调用者的组：只 setuid 不清组，进程还留在 root 的
+         * 附加组里，组可读的文件照样能改 —— 半降权比不降更危险，因为配置
+         * 上看起来已经降了。 */
+        if (o->user_name && o->user_name[0]) {
+            const gid_t base = o->gid != (gid_t)-1 ? o->gid : 0;
+#ifdef HINIT_USE_NSS
+            if (initgroups(o->user_name, base) < 0) {
+                /* 静态构建 / 缺 nsswitch.conf 时 initgroups 会失败。这时退回
+                 * "只有主组"：少给组，但不至于让本来能跑的服务起不来。
+                 * 组不全这件事服务自己有数（它就是跑不起来），比 init 直接
+                 * 拒绝启动要好。 */
+                if (setgroups(1, &base) < 0) return errno;
+            }
+#else
+            /* 静态构建：initgroups 在静态 glibc 里要运行时 dlopen NSS 模块，
+             * 链接期就会警告，initramfs 里也加载不起来。自己读 /etc/group ——
+             * 和 lookup_group 同源，两条路径对外行为必须一致。 */
+            if (fill_groups_local(o->user_name, base) < 0) return errno;
+#endif
+        } else {
+            if (setgroups(0, NULL) < 0) return errno;
+        }
     }
     if (o->gid != (gid_t)-1 && setgid(o->gid) < 0) return errno;
     if (o->uid != (uid_t)-1 && setuid(o->uid) < 0) return errno;

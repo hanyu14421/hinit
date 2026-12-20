@@ -432,7 +432,13 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     /* 配置字段的默认值归这里。oneshot 卡住会把依赖它的服务永远拖在 DOWN，
      * 所以默认给 60 秒；显式写 0 才是不限。 */
     s->restart          = RS_NEVER;
+    /* 三个时长默认值都跟 dinit 走（configs/mconfig.Linux 的
+     * DEFAULT_START_TIMEOUT=60 / DEFAULT_STOP_TIMEOUT=10，restart-delay 0.2）。
+     * 以前 stop 是 3000、restart-delay 是 0，而且这两个数写在 pilot.c 的
+     * 三目里（`? : 3000`）—— 配置层看不见的默认值等于没有默认值。 */
     s->start_timeout_ms = 60000;
+    s->stop_timeout_ms  = 10000;
+    s->restart_delay_ms = 200;
     s->out_mode         = OUT_JOURNAL;
     s->working_dir      = NULL;
     s->term_sig         = SIGTERM;
@@ -448,6 +454,7 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->chain_to         = NULL;
     s->run_uid          = (uid_t)-1;
     s->run_gid          = (gid_t)-1;
+    s->run_user[0]      = '\0';
     s->nice             = INT_MIN;
     s->oom_adj          = INT_MIN;
     s->nofile_soft      = -1;
@@ -708,22 +715,29 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
 
         } else if (!strcmp(k, "term-signal")) {
-            /* 名字而不是编号：SIGTERM 和 15 都能写，但 SIGRTMIN+3 这类
-             * 编号在不同内核/线程模型下不一致，名字才是稳的。 */
+            /* dinit 写的是不带 SIG 前缀的名字（`term-signal = HUP`），而且有
+             * `none`——"不发信号，让它自己想怎么退"。hinit 的配置一直写
+             * SIGTERM，dinit 的写 TERM，两种都收：一个键的两种拼法不该
+             * 变成迁移路上的第一块石头。
+             * 名字而不是编号的旧理由仍然成立：SIGRTMIN+3 这类编号在不同
+             * 内核/线程模型下不一致。 */
             static const struct { const char *n; int v; } tab[] = {
-                { "SIGTERM", SIGTERM }, { "SIGINT",  SIGINT  },
-                { "SIGQUIT", SIGQUIT }, { "SIGHUP",  SIGHUP  },
-                { "SIGUSR1", SIGUSR1 }, { "SIGUSR2", SIGUSR2 },
-                { "SIGKILL", SIGKILL },
+                { "TERM", SIGTERM }, { "INT",  SIGINT  },
+                { "QUIT", SIGQUIT }, { "HUP",  SIGHUP  },
+                { "USR1", SIGUSR1 }, { "USR2", SIGUSR2 },
+                { "KILL", SIGKILL },
             };
-            const char *z = v;
-            if (z[0] == 'S' && z[1] == 'I' && z[2] == 'G') { /* 允许带前缀 */ }
-            int got = 0;
-            for (size_t t = 0; t < sizeof tab / sizeof tab[0]; t++)
-                if (!strcmp(v, tab[t].n)) { s->term_sig = tab[t].v; got = 1; break; }
-            if (!got) {
-                perr(err, errlen, fname, lineno, "term-signal 不认识 '%s'", v);
-                return -EINVAL;
+            if (!strcmp(v, "none")) {
+                s->term_sig = -1;           /* -1 = 不发信号，见 pilot.c */
+            } else {
+                const char *nm = (v[0] == 'S' && v[1] == 'I' && v[2] == 'G') ? v + 3 : v;
+                int got = 0;
+                for (size_t t = 0; t < sizeof tab / sizeof tab[0]; t++)
+                    if (!strcmp(nm, tab[t].n)) { s->term_sig = tab[t].v; got = 1; break; }
+                if (!got) {
+                    perr(err, errlen, fname, lineno, "term-signal 不认识 '%s'", v);
+                    return -EINVAL;
+                }
             }
 
         } else if (!strcmp(k, "env-file")) {
@@ -835,7 +849,9 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             const char *grp = NULL;
             const char *colon = strchr(v, ':');
             size_t ulen = colon ? (size_t)(colon - v) : strlen(v);
-            if (ulen == 0 || ulen >= sizeof usr) {
+            /* 上限取两者中小的那个：run_user 要能完整装下这个名字，
+             * 否则 initgroups 拿到的是一个被截断的用户。 */
+            if (ulen == 0 || ulen >= sizeof usr || ulen >= sizeof s->run_user) {
                 perr(err, errlen, fname, lineno, "run-as 格式：user[:group]");
                 return -EINVAL;
             }
@@ -871,17 +887,30 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             s->run_uid = uid;
             s->run_gid = gid;
+            /* 纯数字的 uid 没有名字可查，留空 —— 那种情况本来就不该
+             * 去猜附加组。 */
+            if (!(end && *end == '\0' && un >= 0)) {
+                memcpy(s->run_user, usr, ulen + 1);
+            } else {
+                s->run_user[0] = '\0';
+            }
 
         } else if (!strcmp(k, "nice")) {
             char *end = NULL;
-            const long n = strtol(v, &end, 10);
-            if (!end || *end != '\0' || n < -20 || n > 19) {
-                perr(err, errlen, fname, lineno, "nice 要在 -20..19 之间，得到 '%s'", v);
+            long n = strtol(v, &end, 10);
+            if (!end || *end != '\0') {
+                perr(err, errlen, fname, lineno, "nice 不是整数 '%s'", v);
                 return -EINVAL;
             }
+            /* dinit 的做法是钳制到系统范围、不报错（"when the given value is
+             * out of range for the operating system, it will be clamped"）。
+             * 报错会拒掉一份本来能跑的配置，而钳制的结果服务也确实跑起来了 ——
+             * 只是优先级和作者写的不完全一样。 */
+            if (n < -20) n = -20;
+            if (n > 19)  n = 19;
             s->nice = (int)n;
 
-        } else if (!strcmp(k, "oom-adj")) {
+        } else if (!strcmp(k, "oom-adj") || !strcmp(k, "oom-score-adj")) {
             char *end = NULL;
             const long n = strtol(v, &end, 10);
             if (!end || *end != '\0' || n < -1000 || n > 1000) {
@@ -943,24 +972,31 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
 
         } else if (!strcmp(k, "restart")) {
-            if (!strcmp(v, "never"))        s->restart = RS_NEVER;
-            else if (!strcmp(v, "on-fail")) s->restart = RS_ON_FAIL;
-            else if (!strcmp(v, "always"))  s->restart = RS_ALWAYS;
+            /* dinit 的取值是 yes|true|on-failure|no|false，hinit 自己的是
+             * never|on-fail|always —— 两套零交集。一个键的两种拼法，
+             * 迁 dinit 配置时第一行就会撞上，所以两套都认。 */
+            if (!strcmp(v, "never") || !strcmp(v, "no") || !strcmp(v, "false"))
+                s->restart = RS_NEVER;
+            else if (!strcmp(v, "on-fail") || !strcmp(v, "on-failure"))
+                s->restart = RS_ON_FAIL;
+            else if (!strcmp(v, "always") || !strcmp(v, "yes") || !strcmp(v, "true"))
+                s->restart = RS_ALWAYS;
             else {
-                perr(err, errlen, fname, lineno, "restart 只接受 never|on-fail|always，得到 '%s'",
-                         v);
+                perr(err, errlen, fname, lineno,
+                     "restart 只接受 never|no|false|on-fail|on-failure|always|yes|true，得到 '%s'",
+                     v);
                 return -EINVAL;
             }
 
         } else if (!strcmp(k, "restart-delay")) {
             unsigned long long n;
-            if (lex_ms(v, &n) < 0) {
-                perr(err, errlen, fname, lineno, "restart-delay 不是非负整数 '%s'", v);
+            if (lex_duration(v, &n) < 0) {
+                perr(err, errlen, fname, lineno, "restart-delay 不是时长 '%s'", v);
                 return -EINVAL;
             }
             s->restart_delay_ms = n;
 
-        } else if (!strcmp(k, "restart-max")) {
+        } else if (!strcmp(k, "restart-max") || !strcmp(k, "restart-limit-count")) {
             unsigned long long n;
             if (lex_u64(v, &n) < 0 || n > 0xffffffffULL) {
                 perr(err, errlen, fname, lineno, "restart-max 超范围 '%s'", v);
@@ -970,8 +1006,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "stop-timeout")) {
             unsigned long long n;
-            if (lex_ms(v, &n) < 0 || n > 3600000ULL) {
-                perr(err, errlen, fname, lineno, "stop-timeout 超范围 '%s'（0–3600000 毫秒）",
+            if (lex_duration(v, &n) < 0 || n > 3600000ULL) {
+                perr(err, errlen, fname, lineno, "stop-timeout 超范围 '%s'（0–3600 秒）",
                          v);
                 return -EINVAL;
             }
@@ -979,8 +1015,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
 
         } else if (!strcmp(k, "start-timeout")) {
             unsigned long long n;
-            if (lex_ms(v, &n) < 0 || n > 3600000ULL) {
-                perr(err, errlen, fname, lineno, "start-timeout 超范围 '%s'（0–3600000 毫秒）",
+            if (lex_duration(v, &n) < 0 || n > 3600000ULL) {
+                perr(err, errlen, fname, lineno, "start-timeout 超范围 '%s'（0–3600 秒）",
                          v);
                 return -EINVAL;
             }

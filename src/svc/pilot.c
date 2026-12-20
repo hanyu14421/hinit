@@ -18,7 +18,7 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now);
 
 uint64_t pilot_backoff_ms(const service_t *s)
 {
-    uint64_t base = s->restart_delay_ms ? s->restart_delay_ms : 100;
+    uint64_t base = s->restart_delay_ms;
     unsigned sh = s->restarts > 6 ? 5 : (s->restarts > 0 ? s->restarts - 1 : 0);
     /* 先挡上限再移位。restart-delay 只校验"是非负整数"，没说上限，
      * 有人写个 2^60 就会在移位里回绕成一个很小的退避 —— 那正好是
@@ -104,6 +104,7 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         .out_mode  = om,
         .uid       = s->run_uid,
         .gid       = s->run_gid,
+        .user_name = s->run_user[0] ? s->run_user : NULL,
         .nice      = s->nice,
         .oom_adj   = s->oom_adj,
         .nofile_soft = s->nofile_soft,
@@ -506,7 +507,7 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
         if (state_go(&s->cur, why) < 0) return -EPERM;
         s->stop_cause        = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
         s->start_deadline_ms = 0;
-        s->stop_deadline_ms  = now + (s->stop_timeout_ms ? s->stop_timeout_ms : 3000);
+        s->stop_deadline_ms  = now + s->stop_timeout_ms;
 
         if (!s->stop_argv) {
             /* 没有停止脚本 = 没有要等的东西。停在 STOPPING 等一件不会发生的事，
@@ -561,14 +562,21 @@ int pilot_stop_why(service_t *s, uint64_t now, why_t why)
      * SIGKILL，区别只在读日志的人要不要去查"谁让它停的"。 */
     s->stop_cause       = (why == W_DEPS_LOST) ? SC_DEPFAIL : SC_REQUEST;
     s->start_deadline_ms = 0;      /* 有人叫它停，启动超时不再有意义 */
-    s->stop_deadline_ms = now + (s->stop_timeout_ms ? s->stop_timeout_ms : 3000);
+    s->stop_deadline_ms = now + s->stop_timeout_ms;
 
     /* oneshot 被要求停，"跑完过"这件事作废 —— 它的完成状态会被清掉重来
      * （prepared-by 就靠这个让准备工作真的重做）。不清的话，停掉再起时
      * 依赖者看到的还是"已经做完了"，准备工作等于没做。 */
     if (s->type == ST_ONESHOT) s->done = 0;
 
-    const int tsig = s->term_sig ? s->term_sig : SIGTERM;
+    /* -1 是 term-signal = none：dinit 允许"一个信号都不发，让它自己发现该退"。
+     * 0 是没配 → 默认 SIGTERM。两者必须分开：none 是有意为之，不能因为 0
+     * 是假值就悄悄变回 SIGTERM。 */
+    const int tsig = s->term_sig < 0 ? 0 : (s->term_sig ? s->term_sig : SIGTERM);
+
+    /* none 不是"发 0 号信号"（那只是探活，什么也不做）。直接进超时等
+     * SIGKILL —— stop_deadline_ms 上面已经设好了，主循环会来收。 */
+    if (tsig == 0) return 0;
 
     if (s->pid > 0) {
         int r = prim_kill(s->pid, tsig);
