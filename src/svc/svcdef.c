@@ -896,18 +896,16 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             if (svc_parse_rlim(v, k, s->rl_addr, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
 
-        } else if (!strcmp(k, "no-new-privs")) {
-            /* 裸键（无值）按"打开"处理，写成 no/false 能明确关掉。 */
+        } else if (!strcmp(k, "no-new-privs") || !strcmp(k, "signal-process-only") ||
+                   !strcmp(k, "start-interruptible") || !strcmp(k, "skippable")) {
+            /* 四个无值键：裸写 = 打开，写 no/false 能明确关掉。
+             * signal-process-only 是"任何时候发信号都只发主进程"，不只是停止。 */
             const int b = svc_bool(v, k, fname, lineno, err, errlen);
             if (b < 0) return -EINVAL;
-            s->no_new_privs = b;
-
-        } else if (!strcmp(k, "signal-process-only")) {
-            /* dinit 原话是"任何时候发信号都只发主进程，不发整个进程组"，
-             * 不只是停止。 */
-            const int b2 = svc_bool(v, k, fname, lineno, err, errlen);
-            if (b2 < 0) return -EINVAL;
-            s->sig_proc_only = b2;
+            if (!strcmp(k, "no-new-privs"))               s->no_new_privs  = b;
+            else if (!strcmp(k, "signal-process-only"))   s->sig_proc_only = b;
+            else if (!strcmp(k, "start-interruptible"))   s->start_intr    = b;
+            else                                          s->skippable     = b;
 
         } else if (!strcmp(k, "ioprio")) {
             if (svc_parse_ioprio(v, k, &s->ioprio, fname, lineno, err, errlen) < 0)

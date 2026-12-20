@@ -9,6 +9,7 @@ g_conns 那次事故就是活例子 —— 静态数组 BSS 清零给出 fd == 0
 
 覆盖：连续请求、分段请求、静默连接超时、连接表满载，以及 fd 0 是否还在。
 """
+import json
 import os
 import signal
 import socket
@@ -548,6 +549,85 @@ try:
     p9.wait(timeout=10)
 except subprocess.TimeoutExpired:
     p9.kill()
+
+# 10) start-interruptible / skippable
+#
+#    三件事分开判，因为它们互相能伪装：
+#    ① 配了 start-interruptible，启动中被停就立刻断（不等 5 秒的启动脚本）；
+#    ② 没配的必须等 —— 只判 ① 的话，一个"永远立刻打断"的实现也能过；
+#    ③ skippable 只认**外部** SIGINT：我们发的取消（stop / 启动超时）
+#       必须仍算失败，不能伪装成"跳过了"。
+aicfg = os.path.join(tmp, "aicfg")
+os.makedirs(aicfg)
+for name, body in (("i1", "type = scripted\nstart-interruptible\ncommand = /bin/sleep 5\n"),
+                   ("i2", "type = scripted\ncommand = /bin/sleep 5\n"),
+                   ("i3", "type = scripted\nskippable\ncommand = /bin/sleep 5\n"),
+                   # 我们自己发的取消（启动超时）不能被 skippable 伪装成"跳过了"。
+                   # 这才是 skippable 最危险的那一面：一个没起来的服务被记成 up。
+                   ("i4", "type = scripted\nskippable\nstart-timeout = 1\n"
+                          "command = /bin/sleep 5\n")):
+    with open(os.path.join(aicfg, name + ".conf"), "w") as f:
+        f.write(body)
+aisock = os.path.join(tmp, "ai.sock")
+os.makedirs(os.path.join(tmp, "ailog"), exist_ok=True)
+env10 = dict(os.environ, HINIT_DIR=aicfg, HINIT_SOCK=aisock,
+             HINIT_LOG_DIR=os.path.join(tmp, "ailog"), HINIT_NO_CGROUP="1")
+p10 = subprocess.Popen([HINIT, "--container"], env=env10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True)
+for _ in range(300):
+    if connectable(aisock):
+        break
+    time.sleep(0.02)
+
+def ctl10(*args):
+    return subprocess.run([HINITCTL] + list(args),
+                          env=dict(env10, HINIT_SOCK=aisock),
+                          capture_output=True, text=True, timeout=20)
+
+def st10(name):
+    """取某个服务的 (state, pid)。"""
+    d = json.loads(ctl10("status", name).stdout)
+    for x in d["svc"]:
+        if x["name"] == name:
+            return x["state"], x["pid"]
+    return "", 0
+
+time.sleep(0.6)
+ok(st10("i1")[0] == "starting", "三个服务都还在启动中")
+ok(ctl10("stop", "i1").returncode == 0, "stop i1（配了 start-interruptible）返回成功")
+fast = False
+for _ in range(40):              # 最多 2 秒
+    if st10("i1")[0] == "down":
+        fast = True
+        break
+    time.sleep(0.05)
+ok(fast, "配了 start-interruptible：启动被立刻打断，没等那个 5 秒的脚本")
+ok(st10("i2")[0] == "starting", "没配的对照服务仍在等启动完成（判据不是永远为真）")
+
+i3pid = st10("i3")[1]
+ok(i3pid > 0, "拿到 i3 的启动脚本 pid")
+try:
+    os.kill(i3pid, signal.SIGINT)
+except OSError:
+    pass
+skipped = False
+for _ in range(60):
+    if st10("i3")[0] == "up":
+        skipped = True
+        break
+    time.sleep(0.05)
+ok(skipped, "skippable：外部 SIGINT 打断启动 = 跳过并算启动完成（up）")
+
+# i4 的 1 秒启动超时早就到了：那个 SIGINT 是我们发的，必须算失败。
+time.sleep(1.6)
+st4, _ = st10("i4")
+ok(st4 != "up", "skippable 不吞我们自己发的取消（启动超时后不是 up，是 %s）" % st4)
+p10.terminate()
+try:
+    p10.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p10.kill()
 
 for pid in (pa, pb):
     try:

@@ -496,6 +496,17 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
             (void)state_go(&s->cur, W_READY);
             console_release_start(s);
             svc_log(s, "start script ok -> up");
+        } else if (s->skippable &&
+                   WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) {
+            /* skippable：这一步被**外部** SIGINT 打断 = 跳过它、继续启动。
+             * "跳过 fsck 照常开机"就是这件事。
+             *
+             * 不需要额外记"这个 SIGINT 是不是我们发的"：我们自己发的取消
+             * （stop 请求、启动超时）都先把状态推到 STOPPING，压根不进这条分支 ——
+             * 走到这里看的就是 cur == STARTING。多一个标记只会是摆设。 */
+            s->fail = F_NONE;
+            (void)state_go(&s->cur, W_READY);
+            svc_log(s, "startup skipped (SIGINT)");
         } else {
             s->fail = WIFSIGNALED(status) ? F_SIGNALED : F_EXIT;
             svc_log(s, "start script failed");

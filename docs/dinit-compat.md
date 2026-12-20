@@ -273,7 +273,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 |---|---|
 | `pass-cs-fd` | 等于放弃自建 NDJSON 控制协议，改成继承 dinit 的 fd。控制协议是 hinit 自己的边界，不为了兼容让出去 |
 | `no-setuid-fixup` 作为独立键 | dinit 里它**不是**独立键，是 `securebits` 的一个 flag。按 flag 实现（见"已经对上的"），不另开键 |
-| `start-interruptible` `skippable` | 这两条是一对，服务的都是"启动可被控制台的 Ctrl-C 打断、被打断就算跑过了"（典型用途是开机时的文件系统检查）。hinit 的 restart 走"失败就按 restart 策略办"，没有"可跳过"这个概念 —— 加它们要先加概念再加键，不是加两个布尔 |
+| `start-interruptible` `skippable` | 已实现，见 C9。两个键一起做才有意义：一个说"启动可以被打断"，一个说"被打断就算跑过了" |
 | `kill-all-on-stop` | 关机脚本专用：停这个服务之前先给系统里**所有别的**进程发 TERM、再发 KILL。hinit 的关机流程已经在 `stop_all` 之后用 `kill(-1)` 兜孤儿（`pid1/init.c`），位置和意图一样；再给单个服务开这个口子，等于允许配置在非关机时刻删掉别人的进程 |
 | `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
 | `consumer-of` `log-buffer-size` | 那是 dinit 的"日志服务消费别的服务的管道"模型。hinit 的 `log-type = pipe` 因此**明确报错**（`还没实现`），而不是静默降级成 buffer |
@@ -311,6 +311,29 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C9. `start-interruptible` / `skippable`
+
+这对键分两半，落在两个不同的地方：
+
+- **`start-interruptible` 在协调循环里**（`sched.c` 的 `S_STARTING` 分支）。
+  启动中被要求停，配了就**现在** SIGINT 打断，没配就等启动完成 —— `S_UP`
+  那一轮自然会停。这不只是"少等几秒"：一个写到一半的 mkfs 被 SIGINT 打断，
+  可能留下半成品。打断用 SIGINT 而不是 `term-signal`，因为 dinit 的口径是
+  "取消启动"，不是"停一个已经跑起来的服务"。
+- **`skippable` 在收尸里**（`pilot_on_exit` 的 scripted/STARTING 分支）。
+  启动脚本被**外部** SIGINT 打断 = 这一步跳过、算启动完成（`up`）。
+
+**没有加"这个 SIGINT 是不是我们发的"的标记。** 一开始加了，后来删了：
+我们自己发的取消（stop 请求、启动超时）都先把状态推到 STOPPING，压根不进
+skippable 那条分支 —— 走进那里看的就是 `cur == STARTING`。多一个标记只是摆设，
+而摆设会让人以为它挡了什么。
+
+判据三条，缺一条这组就是摆设：配了立刻断 / 没配的确实在等（否则一个"永远
+立刻打断"的实现也能过）/ 启动超时后不是 `up`（`skippable` 不能吞我们自己的取消）。
+第三条现在的状态机天然满足 —— 所以注入时得**绕过状态机直接写 `cur = S_UP`**
+才演得出来，用 `state_go()` 注入会因为"STOPPING 到 UP 没有这条边"而注入失败，
+看起来像测试通过。
 
 ### C8. STOPPING 落 DOWN 只能有一个出口
 

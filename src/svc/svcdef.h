@@ -151,6 +151,13 @@ typedef struct service {
     /* 停止命令只跑一次。跑完原进程还活着也不能再跑第二遍 ——
      * 一个 stop 脚本被调两次，好一点的重复 umount，糟一点的重复删数据。 */
     int         stop_ran;
+    /* start-interruptible：启动被要求停时立刻 SIGINT 打断，不等启动完成。
+     * 没配就等 —— 一个写到一半的文件不该因为"有人按了停"被截断。 */
+    int         start_intr;
+    /* skippable（scripted）：启动脚本被**外部** SIGINT 打断 = 这一步跳过了、
+     * 算成功（"跳过 fsck 继续启动"就靠它）。我们自己发的取消不算 ——
+     * 那是"不想跑了"，不是"这一步可以跳"。 */
+    int         skippable;
     /* 跑停止命令时 s->pid 要让位给脚本（收尸靠它匹配，见 svcmgr）。
      * 原服务的 pid/pgid 存这里：宽限期到了还要靠它们清场。 */
     pid_t       stop_saved_pid, stop_saved_pgid;

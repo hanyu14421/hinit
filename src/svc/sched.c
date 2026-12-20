@@ -263,6 +263,22 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                  *   配了 ready-notification 的 —— 等那一个字节。
                  * 两者都需要一条"不会来也要来"的期限，否则一个卡住的服务
                  * 就是一个永远不动的表项，既没日志也没错误。 */
+                /* start-interruptible：启动中被要求停，就现在打断，不等启动完成。
+                 * 没配的等它启动完 —— S_UP 那一轮自然会停。这不只是"少等几秒"：
+                 * 一个写到一半的 mkfs 被 SIGINT 打断，可能留下半成品。
+                 * 打断用 SIGINT 而不是 term-signal：dinit 的口径是"取消启动"，
+                 * 不是"停止一个已经跑起来的服务"。 */
+                if (s->desired == D_DOWN && s->start_intr && s->pid > 0) {
+                    s->stop_cause        = SC_REQUEST;
+                    s->start_deadline_ms = 0;
+                    s->stop_deadline_ms  = now + s->stop_timeout_ms;
+                    signal_service(s, SIGINT);
+                    (void)state_go(&s->cur, W_STOP);
+                    svc_log(s, "startup interrupted (SIGINT)");
+                    moved++;
+                    break;
+                }
+
                 if ((s->type == ST_SCRIPTED || s->ready_kind != READY_NONE) &&
                     s->start_deadline_ms && now >= s->start_deadline_ms) {
                     /* dinit 的行为：启动超时不是"判失败"，是"发 SIGINT 让它收手"，
