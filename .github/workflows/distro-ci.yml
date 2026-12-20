@@ -49,7 +49,14 @@ jobs:
             chimeralinux/chimera:latest sh -euc '
             test "$(uname -m)" = "${{ matrix.arch }}"
             echo "container: $(uname -m)"
-            apk add --no-cache clang meson ninja musl-devel pkgconf binutils
+            # musl-devel-static 必须单独装：chimera 把静态库拆成独立包
+            # （<pkg>-devel-static 是它的命名惯例），而 alpine 合在 musl-devel 里。
+            # 少装它的后果不是"静态链接报错"，是 meson 的 cc.links('-static')
+            # 探测悄悄返回 false、hinit-static 这个 target 根本不生成，然后
+            # `meson compile hinit-static` 报 "target not found" —— 看起来像
+            # 目标名写错了，其实是这个发行版没有 .a。
+            apk add --no-cache clang meson ninja musl-devel musl-devel-static \
+              pkgconf binutils
 
             # 这些是脚本后半段真正用到的，缺了就会在几十行之后以一句
             # "exit code 1" 的形式炸掉，看不出缺的是什么。先问清楚。
@@ -78,6 +85,14 @@ jobs:
 
             echo "::group::static link on musl"
             CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true
+            # meson 用 cc.links('-static') 决定这个 target 存不存在。先问一句，
+            # 让"没有静态 libc"和"target 名写错"能分开报 —— 否则两者都是同一句
+            # 那句 "target not found" 就是从这里来的。
+            if ! meson introspect bdir/static --targets 2>/dev/null | grep -q hinit-static; then
+              echo "::error::meson 没生成 hinit-static：这个环境缺静态 libc（cc.links -static 失败）"
+              echo "chimera 要 musl-devel-static；alpine 合在 musl-devel 里"
+              exit 1
+            fi
             CC=clang meson compile -C bdir/static hinit-static
             test -x bdir/static/hinit-static \
               || { echo "::error::hinit-static 没编出来"; ls -l bdir/static/ || true; exit 1; }
@@ -117,7 +132,7 @@ jobs:
 
             ./checks/checks.sh .
             ./checks/layers.sh src
-          ' 2>&1 | tee "evidence/chimera-${{ matrix.arch }}.log"
+            ' 2>&1 | tee "evidence/chimera-${{ matrix.arch }}.log"
 
       - name: Upload
         if: always()
@@ -193,7 +208,7 @@ jobs:
             ninja --version
             gcc --version | head -1
             clang --version | head -1
-          ' 2>&1 | tee evidence/install.log
+            ' 2>&1 | tee evidence/install.log
 
       - name: Build and test, both compilers, both buildtypes
         env:
@@ -237,7 +252,7 @@ jobs:
             run_one gcc release
             run_one clang debug
             run_one clang release
-          ' 2>&1 | tee "evidence/$DISTRO-$ARCH-build.log"
+            ' 2>&1 | tee "evidence/$DISTRO-$ARCH-build.log"
 
       - name: Verify static binary
         if: matrix.static
@@ -253,7 +268,7 @@ jobs:
               exit 1
             fi
             echo "static: no PT_INTERP"
-          ' 2>&1 | tee evidence/static.log
+            ' 2>&1 | tee evidence/static.log
 
       - name: Clean container
         if: always()
@@ -347,8 +362,16 @@ jobs:
             cat /etc/pacman.d/mirrorlist
             pacman-key --init >/dev/null 2>&1 || true
             pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
-            pacman -Syu --noconfirm
-            pacman -S --noconfirm --needed meson ninja clang pkgconf python gcc
+            # pacman 7 的下载沙箱靠 Landlock LSM + 切到 DownloadUser，容器里两样都没有：
+            #   error: restricting filesystem access failed because the Landlock
+            #          ruleset could not be applied: Operation not permitted
+            #   error: switching to sandbox user 'alpm' failed!
+            #   error: failed to synchronize all databases
+            # 关掉它。这不是放宽安全边界 —— 容器本身已经不在信任边界的这一侧。
+            sed -i "s/^DownloadUser/#DownloadUser/" /etc/pacman.conf || true
+            pacman -Syu --noconfirm --disable-sandbox
+            pacman -S --noconfirm --needed --disable-sandbox \
+              meson ninja clang pkgconf python gcc
             meson --version; ninja --version
             gcc --version | head -1; clang --version | head -1
           '
@@ -383,7 +406,7 @@ jobs:
             run_one clang release
             ./checks/checks.sh .
             ./checks/layers.sh src
-          ' 2>&1 | tee evidence/arch-aarch64-build.log
+            ' 2>&1 | tee evidence/arch-aarch64-build.log
 
       - name: Upload
         if: always()
