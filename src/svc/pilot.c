@@ -128,7 +128,9 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         s->ready_r = -1;
         s->ready_reg = 0;
     }
-    if (s->console_held) { console_release(s); s->console_held = 0; }
+    /* 这里不碰 console：重拉不是"结束"。smooth 重拉的契约是服务没停过，
+     * 中途把 console 让出去，排队者会立刻插进来，然后两个进程抢同一个 tty。
+     * 释放只发生在两处：启动完成（只放 starts 那份）和服务真正结束。 */
 
     /* 配了 console 就不接日志：输出去了终端，再落一份文件是两套重定向
      * 抢同一个 fd。dinit 的文档也是这么定的（log-type 对 console 服务无效）。 */
@@ -429,9 +431,10 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
     s->status = status;
     s->pid    = 0;
     s->start_deadline_ms = 0;      /* 退出了，启动过程结束（成功或失败） */
-    /* 进程没了就得把 console 交出去 —— 不交的话排队的服务永远等一个
-     * 已经死掉的持有者，而且没有任何事件会再来叫醒它们。 */
-    if (s->console_held) { console_release(s); s->console_held = 0; }
+    /* 注意：这里不放 console。"主进程退出"不等于"服务结束" —— 这条函数
+     * 后半段有三条 return 是"主进程没了但服务还在"（bgprocess 组里还有人、
+     * pid-file 说守护进程活着、smooth 待重拉）。释放点见下面各分支和
+     * settle_exit。 */
 
     /* scripted 在 STARTING 里退出 = 启动脚本结束，退出码决定成败。
      * 必须在下面的通用退出处理之前：那套代码假设"退出 = 服务结束"，
@@ -441,6 +444,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
             s->start_deadline_ms = 0;
             s->fail = F_NONE;
             (void)state_go(&s->cur, W_READY);
+            console_release_start(s);
             svc_log(s, "start script ok -> up");
         } else {
             s->fail = WIFSIGNALED(status) ? F_SIGNALED : F_EXIT;
@@ -457,6 +461,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
      * 是启动失败，不是"发射架正常退出"。 */
     if (s->cur == S_UP && s->type == ST_BGPROCESS && pilot_alive_in(s)) {
         s->probe_ms = now + PILOT_PROBE_MS;
+        console_release_start(s);
         svc_log(s, "main exited, group alive (bgprocess)");
         return;
     }
@@ -465,6 +470,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
     if (s->cur == S_UP && s->type == ST_BGPROCESS && s->pid_file &&
         pilot_read_pidfile(s) == 0) {
         s->probe_ms = now + PILOT_PROBE_MS;
+        console_release_start(s);
         svc_log(s, "main exited, pid-file says %d alive", (int)s->daemon_pid);
         return;
     }
@@ -520,6 +526,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         }
         const stop_cause_t cause = s->stop_cause;
         (void)state_go(&s->cur, W_STOPPED);
+        console_release_done(s);
         s->daemon_pid = 0;
         s->stop_deadline_ms = 0;
         /* stop_cause 不清：DOWN 状态下它表示"上次为什么停的"，
@@ -546,6 +553,9 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
  * 两条路都要走它：正常收到 SIGCHLD，和 bgprocess 发现组空了。 */
 static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
 {
+    /* 服务到这里就是真的结束了 —— console 的唯一无条件释放点。 */
+    console_release_done(s);
+
     /* 服务到这里就是真的结束了：daemon_pid 必须清掉。
      * 不清的话下次启动会拿着旧 pid 去判活，而那个 pid 可能已经被
      * 系统分配给一个完全无关的进程 —— 于是"服务没起来"看起来像"还在跑"。 */

@@ -28,3 +28,9 @@ void  console_release(const service_t *s);
 void  console_reset_for_test(int fd);
 
 #endif
+
+/* 两种"放"是两件事：starts-on-console 在启动完成时还，runs-on-console 只在
+ * 服务真正结束时还。"主进程退出"不等于"服务结束"—— bgprocess 的发射架退了、
+ * 后台进程还在 tty 上跑，这时把 console 交出去，两个进程就会抢同一个 tty。 */
+void console_release_start(service_t *s);
+void console_release_done(service_t *s);

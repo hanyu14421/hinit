@@ -81,6 +81,26 @@ int main(void)
     console_release(&a);
     OK(console_ready(&b) == 1);
 
+    /* 两种"放"是两个契约 —— 这是图上那个缺陷的回归。
+     * 原来在"主进程退出"处无条件放，于是 bgprocess 的发射架退了、后台进程
+     * 还在 tty 上，console 已经归了别人。 */
+    console_reset_for_test(1);
+    boot(&a, "runs", CON_RUNS);  console_acquire(&a); a.console_held = 1;
+    boot(&b, "starts", CON_STARTS); console_acquire(&b); b.console_held = 1;
+    console_reset_for_test(1);
+    /* 先让 b 持着，测"启动完成只放 starts 那份" */
+    console_acquire(&b);
+    console_release_start(&b);
+    OK(b.console_held == 0);
+    OK(console_ready(&b) == 1);            /* 其他人立刻能起 */
+    console_acquire(&a);
+    console_release_start(&a);
+    OK(a.console_held == 1);               /* runs 的没被放掉 */
+    OK(console_ready(&b) == 0);            /* 所以别人还得等 */
+    console_release_done(&a);
+    OK(a.console_held == 0);
+    OK(console_ready(&b) == 1);
+
     /* 配置期校验：有 console 键而设备打不开，必须在这里就报错。
      * 上一轮的真机现象是服务在表里躺着 down / desired up、日志一行没有 ——
      * 那比拒绝启动更难查。这台机器上没有 /dev/console，所以下面走真路径；

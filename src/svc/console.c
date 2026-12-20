@@ -67,3 +67,22 @@ void console_release(const service_t *s)
      * 转移给 B（A 先停、B 后起）时，A 的收尾还会走到这里一次。 */
     if (c_owner && !strcmp(c_owner, s->name)) c_owner = NULL;
 }
+
+void console_release_start(service_t *s)
+{
+    /* 启动完成只放 starts 那份。scripts 的启动脚本退出、bgprocess 的主进程
+     * 退出，都是"服务刚开始"而不是"服务结束"。 */
+    if (s->console_held && s->console_mode == CON_STARTS) {
+        console_release(s);
+        s->console_held = 0;
+    }
+}
+
+void console_release_done(service_t *s)
+{
+    /* 服务结束：两种模式都还回去，否则排队的服务会一直等一个死掉的持有者。 */
+    if (s->console_held) {
+        console_release(s);
+        s->console_held = 0;
+    }
+}
