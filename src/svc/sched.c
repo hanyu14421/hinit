@@ -203,7 +203,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                     s->fail = F_TIMEOUT;
                     s->restarts++;
                     const int give_up = (s->restart == RS_NEVER) ||
-                                        (s->restart_max && s->restarts > s->restart_max);
+                                        pilot_restart_over_limit(s, now);
                     if (give_up) {
                         (void)state_go(&s->cur, W_GAVE_UP);
                         s->settled = 1;
@@ -261,7 +261,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                      * 只管 exec 失败的话，restart=never 的 oneshot 超时后会无限重试，
                      * 一个"永不重启"的配置被无声改成"一直重启"。 */
                     const int give_up = (s->restart == RS_NEVER) ||
-                                        (s->restart_max && s->restarts > s->restart_max);
+                                        pilot_restart_over_limit(s, now);
                     if (give_up) {
                         (void)state_go(&s->cur, W_GAVE_UP);
                         s->settled = 1;

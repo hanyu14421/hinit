@@ -27,6 +27,14 @@ void     pilot_group_gone(service_t *s, uint64_t now);
 /* 指数退避，上限 60s。 */
 uint64_t pilot_backoff_ms(const service_t *s);
 
+/* 该不该因为重启太频繁而放弃。窗口到期就重开、计数归零 —— dinit 的
+ * restart-limit-count 限的是"窗口内次数"，不是"连续次数"。
+ *
+ * 放在这里而不是 pilot.c 内部，是因为启动超时（sched.c 的 S_STARTING /
+ * S_UP 两个分支）也要走同一条判据。曾经那两处还留着旧的连续计数，
+ * 结果同一份配置在"普通崩溃"和"启动超时"两条路上表现不一致。 */
+int      pilot_restart_over_limit(service_t *s, uint64_t now);
+
 /* 进程/组是否还有活口；硬杀整个组。
  * 这两个给 reconcile 的 SIGKILL 兜底用 —— 宽限期到了没人处理 SIGCHLD，
  * 只有协调循环自己能补这一刀，所以不能藏在 pilot.c 里当 static。 */

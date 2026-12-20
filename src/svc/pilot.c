@@ -20,7 +20,7 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now);
  * 3 次），不是"连续次数"。差别在"偶尔崩一次"的服务上：每 11 秒崩一次、
  * 每次都重启的进程，在 dinit 下永远攒不到上限，在"连续次数"下会被停掉。
  * 窗口到期就重开、计数归零。返回 1 = 该放弃。 */
-static int restart_over_limit(service_t *s, uint64_t now)
+int pilot_restart_over_limit(service_t *s, uint64_t now)
 {
     if (!s->restart_max) return 0;
     if (s->rl_start_ms == 0 || now - s->rl_start_ms > s->restart_window_ms) {
@@ -148,7 +148,7 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
          * 于是 restart=never 的服务 exec 失败会永远重试 ——
          * 一个"永不重启"配置被无声地改成了"一直重启"。 */
         const int give_up = (s->restart == RS_NEVER) ||
-                            restart_over_limit(s, now);
+                            pilot_restart_over_limit(s, now);
         if (recovering) {
             /* smooth 重拉失败：状态位还是 UP。依赖者看不见任何东西，
              * 这正是 smooth 的全部意义。只有"再也不试了"那一刻才允许降级 ——
@@ -389,7 +389,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         /* 重启上限照样管 —— smooth 是"要重启"的声明，不是"无限重启"的许可。
          * 到了上限就必须降级：一个永远起不来的服务挂在 UP 上，
          * 比停机更糟，依赖者会一直以为后端在。 */
-        if (restart_over_limit(s, now)) {
+        if (pilot_restart_over_limit(s, now)) {
             (void)state_go(&s->cur, W_GAVE_UP);
             s->settled = 1;
             svc_log(s, "exited, smooth recovery gave up (max restarts)");
@@ -474,7 +474,7 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
 
     /* ---- 要重启：先看次数 ---- */
     s->restarts++;
-    if (restart_over_limit(s, now)) {
+    if (pilot_restart_over_limit(s, now)) {
         (void)state_go(&s->cur, W_GAVE_UP);
         s->settled = 1;
         svc_log(s, "gave up (max restarts)");
