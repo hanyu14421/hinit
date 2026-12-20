@@ -159,6 +159,7 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
     so.rl_soft[1] = s->rl_data[0];  so.rl_hard[1] = s->rl_data[1];
     so.rl_soft[2] = s->rl_addr[0];  so.rl_hard[2] = s->rl_addr[1];
     so.no_new_privs = s->no_new_privs;
+    so.caps         = s->caps;
     so.ioprio       = s->ioprio;
     so.log_path     = s->log_file;
     so.log_mode     = s->log_mode;

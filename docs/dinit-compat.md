@@ -272,7 +272,6 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | 键 | 为什么不做 |
 |---|---|
 | `pass-cs-fd` | 等于放弃自建 NDJSON 控制协议，改成继承 dinit 的 fd。控制协议是 hinit 自己的边界，不为了兼容让出去 |
-| `capabilities` | dinit 用的是 IAB 三向量（`cap_iab_set_proc`），不是老的 permitted/effective/inheritable。它和 `no-new-privs` 的交互要逐向量验证 —— 而 no-new-privs 一旦置位，IAB 的提升路径就废了，两个键放一起的语义得先定义清楚 |
 | `securebits` `no-setuid-fixup` `unmask-intr` `signal-process-only` `kill-all-on-start` `start-interruptible` `skippable` | 都是对特定极端场景的细调（信号屏蔽、setuid 修正、重启可打断）。hinit 的 restart 走的是"失败就按 restart 策略办"，没有"可跳过"这个概念，加进来是先加概念再加键 |
 | `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
 | `consumer-of` `log-buffer-size` | 那是 dinit 的"日志服务消费别的服务的管道"模型。hinit 的 `log-type = pipe` 因此**明确报错**（`还没实现`），而不是静默降级成 buffer |
@@ -294,7 +293,19 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `runs-on-console` `starts-on-console` `shares-console` | 已实现，单例仲裁：系统只有一个 console，`runs`/`starts` 独占（有人占着就排队，不是失败），`shares` 既不挡人也不被挡；三种互斥，后写的赢。配了 console 就 `PRIM_OUT_NONE`（dinit 同样规定 `log-type` 对 console 服务无效）。**`/dev/console` 打不开时配置期直接报错**，不让服务在表里静静躺着 down |
 | `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
 | `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
+| `capabilities` `capabilities +=` | 已实现，dinit 的 IAB 三向量原样搬家：`^cap` 同时进 I 和 A（"给非特权进程一个能力"的写法）、`%cap` 只进 A、`!cap` 进 B（从 bounding 砍掉）、裸 `cap` 只进 I。名字带不带 `CAP_` 都认，大小写不敏感；`all` 展开成内核当前的全部位。不链接 libcap —— capset / PR_CAPBSET_DROP / PR_CAP_AMBIENT 三步直接调，顺序在 `capiab.c` 里写明（先砍 bounding、再设 I、最后抬 A；反过来做会拿到一串 EPERM，而每一项本来都能成）。它和 `no-new-privs` 一起配是对的：ambient 在 exec 后仍在，no-new-privs 只是不许 exec 再拿新的，两者不打架 |
 | `inittab-id` `inittab-line` | **明确报错**。这两个键唯一用途是把 getty 注册进 utmp；glibc 的 utmp 在 musl 下没有，静态构建还要拖 NSS。认了不写等于宣称做了没做的事，同 `log-type = pipe` |
+
+### C4. `capabilities` 与 `no-new-privs` 同时配时的顺序
+
+`capiab.c` 在 prim 的子进程里排在 `no-new-privs` **之前**，也在降权之前。
+理由不是风格：三步内核操作都要 CAP_SETPCAP，降权之后就没有了；而
+`no-new-privs` 的语义是"从这里开始不再获得新特权"，把"给服务一个 ambient
+能力"放在它后面，读起来就是自相矛盾 —— 虽然内核对 capset 本身不设这道闸。
+
+`securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
+仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
+从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
 
 ## 时间口径已定
 

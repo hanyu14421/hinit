@@ -491,6 +491,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             continue;
         }
 
+        int plus = 0;
         char *eq = k + strcspn(k, "=:");
         char *v;
         if (*eq == '\0') {
@@ -519,7 +520,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
              * 本来就是追加（同名多行叠加成一条列表），没有 dinit 那种
              * "覆盖"语义。写 += 的人要的是追加，给他追加。 */
             const size_t kl = strlen(k);
-            if (kl && k[kl - 1] == '+') { k[kl - 1] = '\0'; lex_rtrim(k); }
+            plus = (kl && k[kl - 1] == '+');
+            if (plus) { k[kl - 1] = '\0'; lex_rtrim(k); }
             v = lex_lead(eq + 1);
             lex_rtrim(v);
         }
@@ -910,6 +912,16 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             if (svc_parse_ioprio(v, k, &s->ioprio, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
 
+        } else if (!strcmp(k, "capabilities")) {
+            /* dinit 的 IAB 记法，见 capabilities(7)。`+=` 在这里是真的追加，
+             * `=` 是覆盖 —— 从 dinit 抄来的多行配置如果两行都按追加算，
+             * 得到的权限集合会大一圈。 */
+            if (caps_parse(v, &s->caps, plus, err, errlen) < 0) return -EINVAL;
+
+        } else if (!strcmp(k, "capabilities")) {
+            /* IAB 记法。`+=` 追加、`=` 覆盖 —— dinit 口径：都按追加算的话，
+             * 从那边抄来的多行配置会多给一圈权限。 */
+            if (caps_parse(v, &s->caps, plus, err, errlen) < 0) return -EINVAL;
         } else if (!strcmp(k, "log-type")) {
             /* file | buffer | pipe | none。pipe 明确拒绝而不是悄悄当 journal：
              * 那是"把日志交给另一个服务消费"的一整套模型（consumer-of），

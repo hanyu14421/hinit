@@ -143,6 +143,15 @@ static int child_limits(const spawn_opts_t *o)
             return errno;
     }
 
+    /* capabilities 排在降权之前，而且是 no-new-privs 之前：
+     * 三步内核对 privileged 的要求是 CAP_SETPCAP，降权之后就没了；
+     * no-new-privs 虽然不阻止 capset，但它的语义是"从这里开始不再获得
+     * 新特权"，把"给服务一个 ambient 能力"放在它后面读起来就是自相矛盾的。 */
+    if (o->caps.set) {
+        const int ce = caps_apply(&o->caps);
+        if (ce) return ce;
+    }
+
     /* no-new-privs 必须早于 exec，也早于降权：它锁的是"从此不再获得新特权"，
      * 降权本身不需要特权，所以放在前面不会误伤，而且即使降权那步失败，
      * 这个锁也已经落下了。 */

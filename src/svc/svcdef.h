@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include "core/capiab.h"
 
 /* 静态预算：PID 1 不接受 "malloc 失败" 这种失效模式。
  * 32 × (64 + 8×128 + 9×8) ≈ 34KB，可以忽略。 */
@@ -345,6 +346,7 @@ typedef struct service {
     /* no-new-privs。run-as 只决定"我是谁"，挡不住服务里跑一个 setuid
      * 程序把权限提回去；这条补的是后者，两者合起来才是完整的降权。 */
     int         no_new_privs;
+    caps_iab_t  caps;         /* capabilities：IAB 三向量，set=0 表示没配 */
 
     /* ioprio，编码见 prim.h 的 HINIT_IOPRIO_*；-1 = 没配。 */
     int         ioprio;

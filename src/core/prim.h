@@ -3,6 +3,7 @@
 #include "core/ext.h"
 #include <stddef.h>
 #include <sys/types.h>
+#include "core/capiab.h"
 
 /*
  * 内核原语薄壳。封的是错误处理策略，不是 syscall 边界。
@@ -76,6 +77,7 @@ typedef struct {
     /* no-new-privs：一次 prctl。降权只挡住"我是谁"，挡不住
      * "服务里跑一个 setuid 程序把权限拿回来"，这条补的是后者。 */
     int         no_new_privs;
+    caps_iab_t  caps;
 
     /* 已编码的 ioprio 值，-1 = 不设。 */
     int         ioprio;
