@@ -129,6 +129,30 @@ NORETURN static void boot_late(int cmd)
 
     sync();
 
+    /* 容器里 poweroff/halt 不能调 reboot(2)：内核会把它也降级成信号发给 init
+     * （reboot_pid_ns: RB_POWER_OFF/RB_HALT_SYSTEM -> SIGINT），于是"关机"
+     * 变成"init 被信号打死"，而容器管理器是按死法区分两者的 —— 被信号杀死
+     * 算重启。关机就永远关不掉，只会一直重启。
+     *
+     * 这是实打实踩出来的：systemd v262 的 src/shutdown/shutdown.c 只有
+     * arg_verb == "exit" 才 return arg_exit_code，poweroff 照旧落到
+     * reboot(cmd)，所以在 Droidspaces 里 poweroff 的日志停在 "Powering off."
+     * 然后容器又起来了。main 分支已经改了条件：
+     *   if (in_container && IN_SET(cmd, RB_POWER_OFF, RB_HALT_SYSTEM)) {
+     *           log_info("Exiting container.");
+     *           return arg_exit_code;
+     *   }
+     * 注释原话是 "so that our exit status is propagated to the container manager"。
+     * 我们跟新的。
+     *
+     * reboot 不一样：那边必须真的调 reboot(2)，因为那是容器管理器唯一能
+     * 读到"有人要重启"的方式（systemd 同段注释："For reboots we stick to
+     * reboot(), since that is how the container manager learns"）。 */
+    if (cmd != RB_AUTOBOOT && in_child_pidns()) {
+        fprintf(stderr, "[init] in container: 不调 reboot(0x%x)，退出交给容器管\n", cmd);
+        _exit(0);
+    }
+
     if (reboot(cmd) < 0) {
         const int e = errno;
         fprintf(stderr, "[init] reboot(0x%x) failed: %s\n", cmd, strerror(e));

@@ -794,13 +794,23 @@ jobs:
       - name: here poweroff is also a restart (that is this test's limit)
         run: |
           set -eu
-          before=$(sudo wc -l < rootfs/booted)
+          b_before=$(sudo wc -l < rootfs/booted)
+          s_before=$(sudo wc -l < rootfs/stopped 2>/dev/null || echo 0)
           sudo droidspaces --name=hinit-t run /hinitctl poweroff || true
           sleep 8
-          after=$(sudo wc -l < rootfs/booted)
-          echo "poweroff: 启动次数 $before -> $after"
-          test "$after" -gt "$before" \
-            || { echo "::error::poweroff 之后容器没被重拉 —— 保活假设不成立了，这条测试的前提要重写"; \
+          b_after=$(sudo wc -l < rootfs/booted)
+          s_after=$(sudo wc -l < rootfs/stopped 2>/dev/null || echo 0)
+          echo "poweroff: 启动 $b_before -> $b_after，停机 $s_before -> $s_after"
+
+          # init 这边必须再走一遍停机流程：poweroff 在容器里应该是"停干净再 exit"，
+          # 不是"调 reboot(2) 被内核降级成 SIGINT 打死"。
+          test "$s_after" -gt "$s_before" \
+            || { echo "::error::poweroff 没有走停机流程"; sudo cat rootfs/stopped 2>/dev/null || true; exit 1; }
+
+          # 而容器这边照样会被保活拉起来 —— 这是 Droidspaces 的选择，不是我们的。
+          # 它一变，这条测试的前提就得重写。
+          test "$b_after" -gt "$b_before" \
+            || { echo "::error::poweroff 之后容器没被重拉 —— 保活假设不成立，这条测试的前提要重写"; \
                  sudo droidspaces --name=hinit-t info || true; exit 1; }
 
       - name: Cleanup
