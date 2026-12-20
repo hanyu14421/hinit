@@ -12,8 +12,9 @@
  */
 int init_main(void);      /* 正常路径不返回：关机或 _exit(1) */
 /* 非 PID 1 的两个入口。都不是 child_reaper，都不做宿主级动作。 */
-int in_proot(void);       /* 被 proot（纯 ptrace 模拟）trace 着：无 pid namespace，
-                           * /proc 是伪造的，cgroup 路径不可信 */
+/* /proc 自洽吗？不看谁挂的、叫什么名字，只看 /proc/self 和 Pid 字段
+ * 是不是指向自己。不成立时 namespace 和 cgroup 路径一律不可用。 */
+int proc_is_trustworthy(void);
 int user_main(void);      /* 用户会话：$XDG_RUNTIME_DIR + 自己的配置目录 */
 int container_main(void); /* chroot 这类没有 pid namespace 的"容器"：/etc/hinit.d */
 #endif

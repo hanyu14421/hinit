@@ -102,13 +102,13 @@ static int run_without_pid1(int as_container)
      * proot 下整段跳过：它伪造 /proc，/proc/self/cgroup 里写的是宿主的
      * 路径，照着去设限额，限制的是宿主上那群进程。 */
     static char cgbase[512];
-    const int proot = in_proot();
+    const int proc_ok = proc_is_trustworthy();
     fprintf(stderr, "[hinit] run-as 后端: %s\n", svc_id_backend());
-    if (proot)
-        fprintf(stderr, "[hinit] 检测到 proot（纯 ptrace 模拟，无 pid namespace）："
-                        "cgroup 与 /proc 都不可信，全程禁用 cgroup\n");
+    if (!proc_ok)
+        fprintf(stderr, "[hinit] /proc 不可信（/proc/self 或 Pid 对不上自己）："
+                        "namespace 与 cgroup 路径一律不采用，全程禁用 cgroup\n");
 
-    if (!proot && !getenv("HINIT_NO_CGROUP")
+    if (proc_ok && !getenv("HINIT_NO_CGROUP")
         && cgroup_base_from_self(cgbase, sizeof cgbase) == 0) {
         if (cgroup_set_base(cgbase) == 0)
             fprintf(stderr, "[hinit] cgroup 根: %s\n", cgbase);

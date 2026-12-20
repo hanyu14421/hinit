@@ -38,6 +38,8 @@
  */
 static int in_child_pidns(void)
 {
+    if (!proc_is_trustworthy())
+        return -1;      /* /proc 不可信，它里面的 namespace inode 也不可信 */
     struct stat st;
     if (stat("/proc/self/ns/pid", &st) < 0)
         return -1;      /* 判不出来，不是"确定在裸机上" */
@@ -45,36 +47,46 @@ static int in_child_pidns(void)
 }
 
 /*
- * proot 是纯 ptrace 模拟：没有 pid namespace，没有 1 号进程，/proc 是它
- * 自己伪造的。它跟 chroot 不是一回事 —— 纯 chroot 至少 /proc 是真的（如果
- * 挂了），proot 连 /proc/self/cgroup 都可能是宿主的值。照着那个值去设
- * cgroup 限制，打中的是宿主的 cgroup。
+ * 这块 /proc 可不可信 —— 不靠容器名字判断。
  *
- * 判据用 systemd detect_container() 里的那条：TracerPid 非 0，且 tracer 的
- * comm 以 "proot" 开头。proot 不用 pid namespace，所以只要"当前这个调用"
- * 被它 trace 就是它，不用担心认错。
+ * 之前这里是 in_proot()，拿 TracerPid tracee 的 comm 前缀 "proot" 当判据。
+ * 那是名字依赖：comm 谁都能改，而且它回答的是"我被谁 ptrace 了"，不是
+ * 我们真正要问的问题。systemd 的 detect_container() 里有九条判据，八条
+ * 是启发式（自报的环境变量、特定文件名、cgroup 路径字符串），只有
+ * running_in_pidns() 查的是内核硬编码的 inode。名字类的判据天生不可靠。
+ *
+ * 真正要问的是：/proc 里的东西能不能拿来做决定。答案是只看自洽性：
+ *   /proc/self        必须指向自己的 pid
+ *   /proc/self/status 的 Pid 必须是自己的 pid
+ * 真 procfs 这两条恒成立。被伪造、被绑了一个空目录、被 ptrace 模拟器
+ * 换成别的东西，就不成立 —— 不管是哪家做的、叫什么名字。
+ *
+ * 不成立时，所有依赖 /proc 的判断都作废：namespace inode、
+ * /proc/self/cgroup 的路径，一个都不能用。
  */
-int in_proot(void)
+int proc_is_trustworthy(void)
 {
+    char want[32], got[64];
+    snprintf(want, sizeof want, "%d", (int)getpid());
+
+    const ssize_t n = readlink("/proc/self", got, sizeof got - 1);
+    if (n <= 0) return 0;
+    got[n] = '\0';
+    if (strcmp(got, want) != 0) return 0;
+
     FILE *f = fopen("/proc/self/status", "re");
     if (!f) return 0;
     char line[256];
-    long tpid = 0;
+    int ok = 0;
     while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "TracerPid:", 10) != 0) continue;
-        tpid = strtol(line + 10, NULL, 10);
+        if (strncmp(line, "Pid:", 4) != 0) continue;
+        char *p = line + 4;
+        while (*p == ' ' || *p == '\t') p++;
+        ok = (strtol(p, NULL, 10) == (long)getpid());
         break;
     }
     fclose(f);
-    if (tpid <= 0) return 0;
-
-    char path[64], comm[64] = "";
-    snprintf(path, sizeof path, "/proc/%ld/comm", tpid);
-    FILE *g = fopen(path, "re");
-    if (!g) return 0;
-    if (!fgets(comm, sizeof comm, g)) comm[0] = '\0';
-    fclose(g);
-    return strncmp(comm, "proot", 5) == 0;
+    return ok;
 }
 
 static int count_procs(void)

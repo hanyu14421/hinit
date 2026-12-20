@@ -476,26 +476,25 @@ jobs:
       - name: Control plane integration
         run: python3 tests/integration/control.py build/hinit build/hinitctl 2>&1 | tee integration.log
 
-      # proot 是纯 ptrace 模拟：没有 pid namespace，没有 1 号进程，/proc 是
-      # 它伪造的。判据是 TracerPid != 0 且 tracer 的 comm 以 proot 开头
-      # （systemd detect_container() 用的也是这条）。这里不设 HINIT_NO_CGROUP，
-      # 就是为了证明"认出 proot 之后 cgroup 会被自己关掉"，而不是靠外部变量。
-      - name: proot 里必须认出来（无 pid namespace，/proc 不可信）
+      # 不验"是不是 proot"，只验"/proc 被换掉时认不认得出来"。
+      # 判据是自洽性：/proc/self 必须指向自己的 pid，Pid 字段也必须等于它。
+      # 名字可以改、comm 可以改，Pid 改不了。
+      - name: /proc 被换掉时必须认出来（不看容器名字）
         run: |
           sudo apt-get install -y --no-install-recommends proot
-          rm -rf /tmp/pcfg && mkdir -p /tmp/pcfg
+          rm -rf /tmp/fakeproc /tmp/pcfg && mkdir -p /tmp/fakeproc /tmp/pcfg
           printf 'type = process\nrestart = never\ncommand = /bin/sleep 30\n' > /tmp/pcfg/x.conf
+          # 把 /proc 覆盖成一个空目录：/proc/self 解析不出来，
+          # 这正是"不可信"的一种形态，而且跟谁干的、叫什么无关。
           set +e
-          HINIT_DIR=/tmp/pcfg HINIT_CTL_PATH=/tmp/pcfg/h.sock \
-          HINIT_LOG_DIR=/tmp/pcfg/log \
-            timeout 6 proot -b /proc -b /dev -b /sys ./build/hinit --container \
-            > /tmp/proot.log 2>&1
+          HINIT_DIR=/tmp/pcfg HINIT_CTL_PATH=/tmp/pcfg/h.sock HINIT_LOG_DIR=/tmp/pcfg/log \
+            timeout 6 proot -b /tmp/fakeproc:/proc ./build/hinit --container > /tmp/proc.log 2>&1
           set -e
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/proot.log
-          grep "检测到 proot" /tmp/proot.log > /dev/null \
-            || { echo "::error::proot 里没认出来 —— in_proot() 的 TracerPid 判据没生效"; exit 1; }
-          grep "cgroup 与 /proc 都不可信" /tmp/proot.log > /dev/null \
-            || { echo "::error::认出 proot 了但没禁用 cgroup —— 会照着伪造的 /proc/self/cgroup 去限制宿主"; exit 1; }
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/proc.log
+          grep "/proc 不可信" /tmp/proc.log > /dev/null \
+            || { echo "::error::/proc 被换成空目录了，还当成可信的"; exit 1; }
+          grep "全程禁用 cgroup" /tmp/proc.log > /dev/null \
+            || { echo "::error::/proc 不可信却没禁用 cgroup —— 会照着假路径去限制别人"; exit 1; }
 
       - name: Upload
         if: always()
@@ -504,7 +503,7 @@ jobs:
           name: integration-log
           path: |
             integration.log
-            /tmp/proot.log
+            /tmp/proc.log
           if-no-files-found: ignore
 
 
