@@ -629,6 +629,49 @@ try:
 except subprocess.TimeoutExpired:
     p10.kill()
 
+# 11) log-type = pipe + consumer-of：一个服务的输出进另一个服务的 stdin
+#
+#    判的是"字节真的从 w 的 1 走到了 c 的 0"，而不是"配置解析没报错"。
+#    中间要跨：pipe 建在 hinit 这边、写端 dup 给 w、读端 dup 给 c、
+#    两端都不许落在 hinit 手里把对端撑住。
+lcfg = os.path.join(tmp, "lcfg")
+os.makedirs(lcfg)
+got = os.path.join(tmp, "got.txt")
+with open(os.path.join(lcfg, "w.conf"), "w") as f:
+    f.write('type = process\nlog-type = pipe\n'
+            'command = /bin/sh -c "echo hello-from-w; sleep 5"\n')
+with open(os.path.join(lcfg, "c.conf"), "w") as f:
+    f.write('type = process\nconsumer-of = w\ndepends-on = w\n'
+            'command = /bin/sh -c "head -1 > %s; sleep 30"\n' % got)
+lsock = os.path.join(tmp, "l.sock")
+os.makedirs(os.path.join(tmp, "llog"), exist_ok=True)
+env11 = dict(os.environ, HINIT_DIR=lcfg, HINIT_SOCK=lsock,
+             HINIT_LOG_DIR=os.path.join(tmp, "llog"), HINIT_NO_CGROUP="1")
+p11 = subprocess.Popen([HINIT, "--container"], env=env11,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True)
+for _ in range(300):
+    if connectable(lsock):
+        break
+    time.sleep(0.02)
+
+line = ""
+for _ in range(120):
+    try:
+        with open(got) as f:
+            line = f.read().strip()
+    except OSError:
+        line = ""
+    if line:
+        break
+    time.sleep(0.05)
+ok(line == "hello-from-w", "w 的输出进了 c 的 stdin（读到 '%s'）" % line)
+p11.terminate()
+try:
+    p11.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p11.kill()
+
 for pid in (pa, pb):
     try:
         os.kill(pid, signal.SIGKILL)

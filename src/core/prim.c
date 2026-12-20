@@ -89,6 +89,8 @@ spawn_opts_t spawn_opts_blank(void)
     o.log_uid = (uid_t)-1;
     o.log_gid = (gid_t)-1;
     o.ready_w = -1;
+    o.out_fd = -1;
+    o.in_fd = -1;
     o.ready_fd = -1;
     o.console_fd = -1;
     for (int i = 0; i < 3; i++) { o.rl_soft[i] = -1; o.rl_hard[i] = -1; }
@@ -343,6 +345,13 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) { dup2(devnull, 0); close(devnull); }
 
+        /* 别人的输出当我的输入（consumer-of）。必须排在 /dev/null 之后 ——
+         * 先接管道再被 /dev/null 踩掉，服务就读不到任何东西了。 */
+        if (o->in_fd >= 0) {
+            (void)dup2(o->in_fd, STDIN_FILENO);
+            if (o->in_fd > STDERR_FILENO) close(o->in_fd);
+        }
+
         /* 输出重定向放在 exec 之前：服务在哪一行崩的，那一行就在日志里。
          * dup2 会清掉 O_CLOEXEC，所以 exec 之后 1/2 还在；原件自己关掉。
          * 两个流接同一个写端 —— 同一 inode、同一写偏移，顺序天然保留。 */
@@ -371,6 +380,13 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
                 (void)dup2(dn, STDERR_FILENO);
                 if (dn > STDERR_FILENO) close(dn);
             }
+        }
+
+        /* log-type = pipe 的写端。排在这里的理由和上面一样：别被 console 踩。 */
+        if (o->out_fd >= 0) {
+            (void)dup2(o->out_fd, STDOUT_FILENO);
+            (void)dup2(o->out_fd, STDERR_FILENO);
+            if (o->out_fd > STDERR_FILENO) close(o->out_fd);
         }
 
         /* console 覆盖 0/1/2，必须排在 /dev/null 和 out_mode 之后 ——

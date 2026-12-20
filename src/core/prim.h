@@ -100,6 +100,14 @@ typedef struct {
     int         ready_fd;
     const char *ready_name;
 
+    /* log-type = pipe：写端由调用方建好（它要留着读端给 consumer）。
+     * >=0 时 dup2 到 1/2，out_mode 作废 —— 两个同时给的话，结果取决于
+     * dup2 顺序，那不是设计，是运气。 */
+    int         out_fd;
+    /* consumer-of：把另一个服务的管道读端接到本服务的 0。
+     * 必须排在 /dev/null 之后，否则 0 先被 /dev/null 占掉。 */
+    int         in_fd;
+
     /* console fd：>=0 时 0/1/2 全部 dup2 到它，out_mode 作废。
      * console 是唯一一处"输出目的地和日志目的地是同一个地方"的情形，
      * 两套重定向同时打开只会互相踩。 */

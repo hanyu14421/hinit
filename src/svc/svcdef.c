@@ -1,6 +1,7 @@
 #include "svc/svcdef.h"
 #include "core/parse.h"
 #include "svc/svcid.h"
+#include "svc/svclog.h"
 #include "svc/svccon.h"
 #include "svc/svclim.h"
 #include "svc/svclex.h"
@@ -317,6 +318,9 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
      * svcmgr_run 启动时会对每个服务调一次 prepare，写那边就等于
      * 把刚读进来的 run-as 悄悄清成"没配"。 */
     s->pid_file         = NULL;
+    s->consumer_of      = NULL;
+    s->log_r            = -1;
+    s->log_w            = -1;
     s->smooth           = 0;
     s->sock_path        = NULL;
     s->sock_mode        = 0666;      /* dinit 的默认值 */
@@ -918,22 +922,17 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
         } else if (!strcmp(k, "securebits")) {
             if (secbits_parse(v, &s->secbits, plus, err, errlen) < 0) return -EINVAL;
         } else if (!strcmp(k, "log-type")) {
-            /* file | buffer | pipe | none。pipe 明确拒绝而不是悄悄当 journal：
-             * 那是"把日志交给另一个服务消费"的一整套模型（consumer-of），
-             * 没实现就说没实现 —— 静默降级等于宣称了一件没发生的事。 */
-            if (!strcmp(v, "file"))        s->out_mode = OUT_FILE;
-            else if (!strcmp(v, "none"))   s->out_mode = OUT_DISCARD;
-            else if (!strcmp(v, "buffer")) s->out_mode = OUT_JOURNAL;
-            else if (!strcmp(v, "pipe")) {
-                perr(err, errlen, fname, lineno,
-                     "log-type = pipe 还没实现（那需要 consumer-of 那套日志服务模型），"
-                     "先用 file");
-                return -EINVAL;
-            } else {
-                perr(err, errlen, fname, lineno,
-                     "log-type 只接受 file|buffer|none，得到 '%s'", v);
+            if (log_type_set(s, v, fname, lineno, err, errlen) < 0) return -EINVAL;
+
+        } else if (!strcmp(k, "consumer-of")) {
+            /* 消费另一个服务的输出（它必须是 log-type = pipe）。
+             * 名字长度上限和别的名字字段一致。 */
+            if (!*v || strlen(v) >= sizeof cfg->consstr[idx]) {
+                perr(err, errlen, fname, lineno, "consumer-of 的服务名太长或为空");
                 return -EINVAL;
             }
+            memcpy(cfg->consstr[idx], v, strlen(v) + 1);
+            s->consumer_of = cfg->consstr[idx];
 
         } else if (!strcmp(k, "logfile")) {
             if (strlen(v) >= sizeof cfg->logfile[idx]) {
@@ -1290,5 +1289,7 @@ int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
     /* 跨键校验必须放在这里：type 和 console 键谁先写是不定的，
      * 解析到 console 那一行时 type 可能还没读到。 */
     if (cfg->n > 0 && svc_check_console(cfg, err, errlen) < 0) return -EINVAL;
+    /* 放在最后：log-type 和 consumer-of 谁先写不定，和 console 三键同一个理由。 */
+    if (cfg->n > 0 && log_check_cfg(cfg, err, errlen) < 0) return -EINVAL;
     return 0;
 }

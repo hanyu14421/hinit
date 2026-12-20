@@ -245,8 +245,14 @@ static void t_limits_keys(void)
     OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = none\n",
                  err, sizeof err) == 0);
     OK(cfg.svcs[0].out_mode == OUT_DISCARD);
-    /* pipe 还没实现，必须明确报错而不是悄悄当 journal */
+    /* pipe：输出进一条由别的服务消费的管道（consumer-of） */
     OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = pipe\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].out_mode == OUT_PIPE);
+    OK(cfg.svcs[0].log_r == -1 && cfg.svcs[0].log_w == -1);
+
+    /* 不认识的值必须报错，不能悄悄当 journal */
+    OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = socket\n",
                  err, sizeof err) < 0);
 
     /* ready-notification：pipefd:N | pipevar:NAME */

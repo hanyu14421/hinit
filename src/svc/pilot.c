@@ -2,6 +2,7 @@
 
 #include "core/prim.h"
 #include "svc/console.h"
+#include "svc/svclog.h"
 #include "core/parse.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -183,9 +184,29 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
         so.ready_name = (s->ready_kind == READY_ENV) ? s->ready_env : NULL;
     }
 
+    /* log-type = pipe：拿一个写端给子进程。仓库里那根（s->log_w）不交出去 ——
+     * 交了它，子进程一 exec 就只剩它自己那一份，服务重启时对端就断了。 */
+    int pipe_w = -1;
+    if (s->out_mode == OUT_PIPE) {
+        const int w = log_pipe_write_end(s);
+        if (w < 0) {
+            if (rp[0] >= 0) { close(rp[0]); close(rp[1]); }
+            return w;
+        }
+        pipe_w = so.out_fd = w;
+    }
+    /* consumer-of：这个服务的 0 是另一个服务的管道读端。
+     * 找不到源（没启动过、没建管道）就不接管，stdin 走 /dev/null。 */
+    int cons_r = -1;
+    if (s->cons_src) cons_r = so.in_fd = log_pipe_read_end(s->cons_src);
+
     pid_t p = 0;
     int rd = -1;
     int r = prim_spawn_opts(s->argv, s->envp, &so, &rd, &p);
+    /* 两端的副本只给子进程用：留在父进程里，管道就永远等不到"没人写了"
+     * （虽然这里本来也不等 EOF，但没有理由多留一份）。 */
+    if (pipe_w >= 0) close(pipe_w);
+    if (cons_r >= 0) close(cons_r);
     if (r == 0) {
         s->out_r = rd;
         s->out_owner_pid = p;

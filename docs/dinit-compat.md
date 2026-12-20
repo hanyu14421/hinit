@@ -276,7 +276,7 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `start-interruptible` `skippable` | 已实现，见 C9。两个键一起做才有意义：一个说"启动可以被打断"，一个说"被打断就算跑过了" |
 | `kill-all-on-stop` | 关机脚本专用：停这个服务之前先给系统里**所有别的**进程发 TERM、再发 KILL。hinit 的关机流程已经在 `stop_all` 之后用 `kill(-1)` 兜孤儿（`pid1/init.c`），位置和意图一样；再给单个服务开这个口子，等于允许配置在非关机时刻删掉别人的进程 |
 | `load-options` | dinit 用它在配置里做变量替换。hinit 的键值就是字面量，没有求值层 —— 加这个等于加一门小语言 |
-| `consumer-of` `log-buffer-size` | 那是 dinit 的"日志服务消费别的服务的管道"模型。hinit 的 `log-type = pipe` 因此**明确报错**（`还没实现`），而不是静默降级成 buffer |
+| `log-buffer-size` | 只对 `log-type = buffer` 有意义，而 hinit 的 buffer 走统一日志（见 C10），没有可调上限。要做得先有"环形缓冲 + catlog"那一层 |
 | `always-chain` | hinit 把 `chain-to` 提到系统级并在 `boot_late()` 前无条件执行，行为已经等价，没有单独的服务级开关可说 |
 
 ## 已经对上的
@@ -292,7 +292,8 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 | `run-in-cgroup` | 已实现，但**语义是降级**：进了共享笼子之后它就不再是隔离边界（笼子里可能坐着别人），所以停止时不整笼杀、不删目录、不改限额，`iso` 如实报 `cgroup-shared`。日志在进入时打一行 `joining shared cgroup ... (not an isolation boundary)` |
 | `ready-notification` | 已实现，`pipefd:N` / `pipevar:NAME` 都支持。`process` 型在收到字节前停在 STARTING，`start-timeout` 从这一刻算；不配 `start-timeout` 就是一直等（dinit 口径，不偷偷给默认值） |
 | `rlimit-core/data/addrspace` `no-new-privs` `ioprio` | 已实现。`rlimit-*` 接受 `soft[:hard]` 和 `unlimited`；`ioprio` 四档 `none/idle/realtime:PRIO/best-effort:PRIO` |
-| `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现。`log-type = pipe` 明确报错（不静默降级） |
+| `log-type = file` + `logfile` `logfile-permissions` `logfile-uid` `logfile-gid` | 已实现 |
+| `log-type = pipe` + `consumer-of` | 已实现，见 C10 |
 | `runs-on-console` `starts-on-console` `shares-console` | 已实现，单例仲裁：系统只有一个 console，`runs`/`starts` 独占（有人占着就排队，不是失败），`shares` 既不挡人也不被挡；三种互斥，后写的赢。配了 console 就 `PRIM_OUT_NONE`（dinit 同样规定 `log-type` 对 console 服务无效）。**`/dev/console` 打不开时配置期直接报错**，不让服务在表里静静躺着 down |
 | `unmask-intr` | 认，不需要做事：hinit 从不屏蔽 SIGINT，spawn 时全部复位成 `SIG_DFL`，行为本来就等于"未屏蔽" |
 | `starts-rwfs` | 认，不需要做事：它的意思是"此刻可以去建控制 socket / 记 wtmp"，而 hinit 的控制面在启动时就建好了，时点本来就对 |
@@ -311,6 +312,39 @@ pidfd 追踪或子孙扫描（`/proc` 扫 ppid 链），两者都要在孙辈 fo
 `securebits` 一族（`keep-caps` / `no-setuid-fixup` / `noroot` 及各自 `-locked`）
 仍未做：它是 `capabilities` 的配套，但内核不提供读回接口，无法像 IAB 那样
 从 `/proc/self/status` 验真值 —— 只写不验的键，宁可不加。
+
+### C10. `log-type = pipe` + `consumer-of`：管道归 hinit，不归任何一边
+
+一条管道把一个服务的输出（1/2）接到另一个服务的标准输入（0）。管道归 hinit
+所有，两端都常驻在 `service_t` 里（`log_r` / `log_w`），启动时各 `dup` 一份
+给对应的子进程，repo 里那两根不交出去。
+
+**为什么常驻而不关：** 服务重启要复用同一条管道。每次都新建的话，消费者手里
+还是旧的读端，被消费的那个下次写就是 EPIPE，而且它自己不知道 —— 症状是
+"日志服务活着但什么也收不到"，而原因在另一个进程的文件描述符表里。
+
+**代价：消费者永远读不到 EOF。** 这是有意的，不是漏了关。要 EOF 就得允许
+管道被换，换了就对端断了 —— 两件事只能选一件，而"日志流"这个语义不需要 EOF。
+
+**校验三条都在配置期**（`svclog.c` 的 `log_check_cfg`，放在 `cfg_load_dir` 末尾，
+和 console 三键同一个理由：`log-type` 和 `consumer-of` 谁先写不定）：
+
+1. `consumer-of` 指向的服务必须存在；
+2. 它必须 `log-type = pipe`（否则消费者拿到的是 `/dev/null`，日志永远空 ——
+   "空的"和"还没来得及写"在日志里分不开，这是最难查的那一类）；
+3. 消费者只能是 `process` / `bgprocess`（scripted 跑完就退，接不住一条持续的流）。
+
+名字在**配置期**就解析成 `cons_src` 指针：`pilot_start()` 的签名里只有
+`service_t *s`，拿不到整张表，运行期按名字扫全表既慢又要多传一个参数。
+配置加载完成后 `svcs` 数组不再搬，指针稳定。
+
+`log-type = buffer` 现在是统一日志的别名（不是环形缓冲）。真正的 buffer 需要
+"存放层 + catlog"一整套，没做就不假装有 —— 但也不报错，因为统一日志本身就比
+"每人一份内存缓冲"更接近 hinit 的取向，只是**不能**再声称 `log-buffer-size` 生效。
+
+判据一条就够，但必须是端到端的：`w` 输出 `hello-from-w`，`c`（`head -1`）
+把它写进文件，测试读文件比对内容。只判"配置解析没报错"的话，接错 fd 的实现
+照样过。注入（不把写端交给子进程）确认转 FAIL。
 
 ### C9. `start-interruptible` / `skippable`
 

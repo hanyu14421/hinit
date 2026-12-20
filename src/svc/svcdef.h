@@ -40,6 +40,10 @@ typedef enum {
      * 这里只负责 append，永远不 truncate：重启会擦掉上次崩溃前那几行，
      * 而那正是最该留的。 */
     OUT_FILE,
+    /* dinit 的 log-type=pipe：写进一条管道，由另一个服务的 stdin 消费
+     * （consumer-of）。管道归 hinit 所有，两端都留在 service_t 里 ——
+     * 服务重启时复用同一条，否则消费者那边会看到对端换了一个新管道。 */
+    OUT_PIPE,
 } out_mode_t;
 
 /* 就绪通知的三档。NONE 是默认 —— 不配就是"exec 成功即就绪"，
@@ -143,6 +147,16 @@ typedef struct service {
     /* ---- 配置 ---- */
     const char *name;
     svc_type_t  type;
+    /* consumer-of：消费哪个服务的输出。NULL = 不消费。
+     * 被消费的那个服务必须 log-type = pipe（配置期校验）。 */
+    const char *consumer_of;
+    /* 上面那个名字在配置期解析出来的源服务。配置加载完之后 svcs 数组不再搬，
+     * 指针稳定 —— 运行期就不用每轮按名字扫一遍全表。 */
+    const struct service *cons_src;
+    /* 管道的两端。log_w 常驻在 hinit 这边，启动时 dup 一份给子进程；
+     * 不关它，所以消费者读不到 EOF —— 这是有意的：管道要跨服务重启复用，
+     * 关了就只能换一条新的，而消费者手里还是旧的。 */
+    int         log_r, log_w;
     char      **argv;
     /* 停止脚本。NULL = 没有，停止时按 term-signal 走。
      * scripted 用它做清理；process/bgprocess 用它"代替"发信号
@@ -445,6 +459,7 @@ typedef struct {
     char  stop_args[CFG_MAX_SERVICES][CFG_MAX_ARGS][CFG_MAX_ARG_LEN];
     char *stop_argv[CFG_MAX_SERVICES][CFG_MAX_ARGS + 1];
     char  depstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
+    char  consstr[CFG_MAX_SERVICES][CFG_MAX_NAME];   /* consumer-of 的服务名 */
     char  envstr[CFG_MAX_SERVICES][CFG_MAX_ENV][CFG_MAX_ARG_LEN];
     char  workdir[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  pidfile[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
