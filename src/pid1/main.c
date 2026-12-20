@@ -3,12 +3,25 @@
 #include "pid1/svcmgr.h"
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 
 /* 入口只有一件事：判断"我是不是 PID 1"。
  * 是 → 走 init 宿主（永不返回）；否 → 走纯服务管理器（demo / 测试 / 将来当库用）。 */
 int main(int argc, char **argv)
 {
+    /* SIGPIPE 在这里就忽略掉，覆盖全部三条入口（--user / PID 1 / demo）。
+     *
+     * PID 1 本来就靠内核的 SIGNAL_UNKILLABLE 兜着（kernel/fork.c:2541，
+     * sig_task_ignored 直接把 SIG_DFL 的 SIGPIPE 吃掉），不需要这一行。
+     * 但 --user 不是 PID 1：stdout/stderr 就是那个终端，终端一关，任何一次
+     * fprintf 都是 EPIPE + SIGPIPE 默认动作 = 当场没了，服务一个都没停。
+     *
+     * 不会污染服务：prim.c 在 exec 之前把 SIGPIPE 在内的六个复位成 SIG_DFL
+     * （SIG_IGN 跨 exec 是保留的，不复位就等于把 init 的选择强加给每个服务）。
+     * 上面第 6 条集成测试验的就是服务那边确实是默认处置。 */
+    (void)signal(SIGPIPE, SIG_IGN);
+
     /* --user 是显式的，不靠 getpid() 猜：同一个二进制既能当 PID 1，
      * 也能在用户会话里当普通进程（dinit 的 -u 同理）。 */
     if (argc > 1 && (!strcmp(argv[1], "--user") || strcmp(argv[1], "-u") == 0))

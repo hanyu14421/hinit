@@ -239,5 +239,25 @@ except subprocess.TimeoutExpired:
     rc = -1
 ok(rc == 0, "SIGTERM 之后干净退出（exit=%s）" % rc)
 
+# 8) 自己的 stdio 挂在坏 pipe 上时，init 自己不该被 SIGPIPE 带走。
+#    第 6 条验的是"服务收到的是默认处置"，这一条验的是"init 自己忽略"——
+#    两件事不矛盾，也不该互相顶掉。--user 不是 PID 1，没有 SIGNAL_UNKILLABLE
+#    兜底：终端一关，任何一次 fprintf 都是 EPIPE + SIGPIPE 默认动作。
+r, w = os.pipe()
+os.close(r)                       # 读端立刻关：写端再写就是 EPIPE
+pipe_run = tempfile.mkdtemp(prefix="hinit-pipe-")
+env3 = dict(os.environ, XDG_RUNTIME_DIR=pipe_run, HINIT_DIR=cfg,
+            HINIT_NO_CGROUP="1")
+p3 = subprocess.Popen([HINIT, "--user"], env=env3, stdout=w, stderr=w,
+                      start_new_session=True)
+os.close(w)
+time.sleep(1.2)
+ok(p3.poll() is None, "stdio 是坏 pipe 时 --user 不该被 SIGPIPE 带走")
+p3.terminate()
+try:
+    p3.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p3.kill()
+
 print("integration/control: %d failed" % fails)
 sys.exit(1 if fails else 0)

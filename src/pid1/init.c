@@ -27,6 +27,12 @@
  * 就是这样）时它只有一个值，和裸机一模一样 —— 实测 NSpid: 3，被判成裸机，
  * 容器分支整个没执行，而 CI 是绿的。
  *
+ * 三态，不是两态。读不到 namespace 的时候返回 -1，调用方必须把 -1 和 0
+ * 分开处理：0 会走裸机路径，那条路的第一步就是 prim_umount_all()，在容器里
+ * 那是去卸宿主的 /proc、/sys、bind 挂载。判不出来的时候按"最不具破坏性的
+ * 一边"站，也就是按容器处理 —— 误判成容器最坏只是少卸几个文件系统，
+ * 误判成裸机是会伤到宿主。
+ *
  * 为什么非要分：裸机上 PID 1 退出等于内核 panic，容器里 PID 1 退出正是
  * reboot 该做的事；裸机上要 umount 全部非根文件系统，容器里一件都不该卸。
  */
@@ -34,8 +40,8 @@ static int in_child_pidns(void)
 {
     struct stat st;
     if (stat("/proc/self/ns/pid", &st) < 0)
-        return 0;
-    return (unsigned long)st.st_ino != 0xEFFFFFFCUL;
+        return -1;      /* 判不出来，不是"确定在裸机上" */
+    return (unsigned long)st.st_ino != 0xEFFFFFFCUL ? 1 : 0;
 }
 
 static int count_procs(void)
@@ -106,13 +112,16 @@ NORETURN static void boot_late(int cmd)
      * （它只放过 / 一个挂载点），卸完再读就是 fopen 失败、返回 0，
      * 于是容器分支整个不执行 —— 而外面看容器照样停了，分辨不出走的哪条。
      * 这个顺序错了一次，CI 是绿的。 */
-    const int in_container = in_child_pidns();
+    const int ns = in_child_pidns();
+    /* -1（判不出来）按容器处理，理由见 in_child_pidns()：这条路唯一的破坏性
+     * 动作是 prim_umount_all()，而它在容器里卸的是宿主的挂载。 */
+    const int in_container = ns != 0;
 
     /* 容器里 init 的退出码和 stderr 外面都看不见，把判定依据先落盘：
      * 这一条出过错（返回 0 导致容器分支整个没执行），没有它只能靠猜。 */
     {
         char diag[160];
-        snprintf(diag, sizeof diag, "in_container=%d cmd=0x%x\n", in_container, cmd);
+        snprintf(diag, sizeof diag, "ns=%d in_container=%d cmd=0x%x\n", ns, in_container, cmd);
         if (prim_write_str("/container-diag", diag) < 0)
             fprintf(stderr, "[init] warn: 写 /container-diag 失败（%s）\n", strerror(errno));
     }
@@ -187,11 +196,17 @@ NORETURN static void boot_late(int cmd)
         _exit(0);
     }
 
-    /* 这一行下面的代码在正常路径上是走不到的：子 pid namespace 里
-     * reboot_pid_ns() 直接 do_exit(0)；裸机上只要有 CAP_SYS_BOOT 也不返回。
-     * 唯一能返回的是没权限，errno == EPERM（docker 里 reboot(2) 就是
-     * -EPERM，因为那不是 child_reaper）。那就退出去，把控制权交回
-     * 容器管理器 / 调用方，别停在半死状态。 */
+    /* 这一行下面的代码在正常路径上走不到。
+     *
+     * reboot(2) 的返回值只有两种可能：
+     *   - 有 CAP_SYS_BOOT：先过权限检查，再进 reboot_pid_ns()。子 pid
+     *     namespace 里那一步是 do_exit(0)，永不返回；初始 namespace 里
+     *     是真重启，也不返回。
+     *   - 没有 CAP_SYS_BOOT：syscall 在进 reboot_pid_ns() 之前就 -EPERM。
+     *     Docker 默认丢弃 CAP_SYS_BOOT，所以 docker 里的 -EPERM 是这个原因，
+     *     跟"是不是 child_reaper"没有关系。
+     * 能走到下一行的只有后一种。那就退出去把控制权交回容器管理器 /
+     * 调用方，别停在半死状态。 */
     if (reboot(cmd) < 0) {
         const int e = errno;
         fprintf(stderr, "[init] reboot(0x%x) failed: %s\n", cmd, strerror(e));
@@ -263,13 +278,6 @@ int init_main(void)
     const svcmgr_exit_t r = svcmgr_run(&m);
     fprintf(stderr, "[init] svcmgr exited (%d), shutting down\n", (int)r);
 
-    /* 在子 pid namespace 里收到 SIGHUP，说明有人调了 reboot(2)、内核把它降级
-     * 成发给我们的信号。服务已经停干净了，此时再调 reboot(2) 只会再收到一个
-     * SIGHUP —— 死循环。直接退出，让 namespace 收尾、容器管这一层重拉。
-     * LXC 里 reboot 就是这么走的。
-     *
-     * 裸机上（NSpid 只有一个数）不能退：PID 1 退出 = 内核 panic。那种 SIGHUP
-     * 是"重启"的通用约定，落到下面的 RB_AUTOBOOT。 */
     /* 默认关机：stop / demo 到期 / 出错全部落到 RB_POWER_OFF。
      * "误重启"比"误关机"难收拾 —— 后者只是停了，前者会带着没修好的问题回来。 */
     int how = RB_POWER_OFF;
