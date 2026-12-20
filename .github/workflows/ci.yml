@@ -710,17 +710,17 @@ jobs:
             HINIT_LOG_DIR=/tmp/cg/log ./build/hinit --container > /tmp/cg/h.out 2>&1 &
           HPID=$!
           sleep 1.5
-          sudo ./build/hinitctl status a > /tmp/cg/a.json 2>&1 || true
+          sudo env HINIT_SOCK=/tmp/cg/h.sock ./build/hinitctl status a > /tmp/cg/a.json 2>&1 || true
           cat /tmp/cg/a.json
           grep -q '"iso":"cgroup-shared"' /tmp/cg/a.json \
             || { echo "::error::共享笼子没有如实报成 cgroup-shared —— 会让人以为它是隔离边界"; sudo kill $HPID; exit 1; }
-          sudo ./build/hinitctl status b > /tmp/cg/b.json 2>&1 || true
+          sudo env HINIT_SOCK=/tmp/cg/h.sock ./build/hinitctl status b > /tmp/cg/b.json 2>&1 || true
           APID=$(python3 -c "import json;d=json.load(open('/tmp/cg/a.json'));print([s['pid'] for s in d['svc'] if s['name']=='a'][0])")
           BPID=$(python3 -c "import json;d=json.load(open('/tmp/cg/b.json'));print([s['pid'] for s in d['svc'] if s['name']=='b'][0])")
           test -n "$APID" && test -n "$BPID" \
             || { echo "::error::两个服务没都起来，ap=$APID bp=$BPID"; sudo kill $HPID; exit 1; }
           echo "a=$APID b=$BPID"
-          sudo ./build/hinitctl stop a || true
+          sudo env HINIT_SOCK=/tmp/cg/h.sock ./build/hinitctl stop a || true
           sleep 1.5
           if sudo kill -0 "$BPID" 2>/dev/null; then
             echo "同笼的 b 还活着（对）"
