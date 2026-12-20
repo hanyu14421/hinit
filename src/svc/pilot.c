@@ -109,24 +109,33 @@ static int spawn_now(service_t *s, uint64_t now, int recovering)
 
     const int om = (s->out_mode == OUT_JOURNAL) ? PRIM_OUT_PIPE
                  : (s->out_mode == OUT_DISCARD) ? PRIM_OUT_NULL
+                 : (s->out_mode == OUT_FILE)    ? PRIM_OUT_FILE
                  : PRIM_OUT_NONE;
 
     /* 身份与限额原样从配置搬进 spawn。这里不做任何"取默认值"的加工 ——
      * 哨兵一路传到 prim，只有 prim 知道 -1 和 INT_MIN 是什么意思。 */
-    const spawn_opts_t so = {
-        .wd        = s->working_dir,
-        .join_file = join[0] ? join : NULL,
-        .out_mode  = om,
-        .uid       = s->run_uid,
-        .gid       = s->run_gid,
-        .user_name = s->run_user[0] ? s->run_user : NULL,
-        .nice      = s->nice,
-        .oom_adj   = s->oom_adj,
-        .nofile_soft = s->nofile_soft,
-        .nofile_hard = s->nofile_hard,
-        .listen_fd   = s->sock_fd,
-        .listen_name = s->name,
-    };
+    spawn_opts_t so = spawn_opts_blank();
+    so.wd        = s->working_dir;
+    so.join_file = join[0] ? join : NULL;
+    so.out_mode  = om;
+    so.uid       = s->run_uid;
+    so.gid       = s->run_gid;
+    so.user_name = s->run_user[0] ? s->run_user : NULL;
+    so.nice      = s->nice;
+    so.oom_adj   = s->oom_adj;
+    so.nofile_soft = s->nofile_soft;
+    so.nofile_hard = s->nofile_hard;
+    so.listen_fd   = s->sock_fd;
+    so.listen_name = s->name;
+    so.rl_soft[0] = s->rl_core[0];  so.rl_hard[0] = s->rl_core[1];
+    so.rl_soft[1] = s->rl_data[0];  so.rl_hard[1] = s->rl_data[1];
+    so.rl_soft[2] = s->rl_addr[0];  so.rl_hard[2] = s->rl_addr[1];
+    so.no_new_privs = s->no_new_privs;
+    so.ioprio       = s->ioprio;
+    so.log_path     = s->log_file;
+    so.log_mode     = s->log_mode;
+    so.log_uid      = s->log_uid;
+    so.log_gid      = s->log_gid;
 
     pid_t p = 0;
     int rd = -1;

@@ -1,5 +1,6 @@
 #include "svc/svcdef.h"
 #include "core/parse.h"
+#include "svc/svcid.h"
 #include "svc/svclex.h"
 #include "core/prim.h"
 
@@ -14,127 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* run-as 的身份解析后端，按构建形态分流：
- *
- *   glibc 动态（HINIT_USE_NSS）—— 先走 getpwnam_r，查不到再回落本地文件。
- *     发行版装机之后 LDAP / sssd / winbind 里的用户真有可能要 run-as，
- *     而且动态构建的运行期环境是完整的，NSS 模块加载得起来。
- *     回落是必要的：容器里常常没有 nsswitch.conf，但 /etc/passwd 就在那儿。
- *
- *   静态 / musl —— 只读 /etc/passwd、/etc/group。
- *     静态 glibc 的 NSS 靠运行时 dlopen libnss_files.so，initramfs 里没有
- *     那个 .so，链接期也会警告；musl 本来就没有 NSS 动态模块这套东西。
- *     PID 1 早期启动不该依赖"运行期才加载的插件"。
- *
- * 两条路径的对外行为必须一致：数字 uid 直接接受、找不到就报错、
- * 只写用户时取主组（NSS 用 pw_gid，本地读第 4 个字段）。 */
-static int lookup_user(const char *name, uid_t *uid, gid_t *gid)
-{
-#ifdef HINIT_USE_NSS
-    struct passwd pw, *res = NULL;
-    char pbuf[4096];
-    if (getpwnam_r(name, &pw, pbuf, sizeof pbuf, &res) == 0 && res) {
-        *uid = pw.pw_uid;
-        *gid = pw.pw_gid;
-        return 0;
-    }
-    /* 落到本地文件：NSS 没配或者模块不在，不代表本地没有这个用户 */
-#endif
-    char buf[65536];
-    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
-    if (n <= 0) return -ENOENT;
-
-    for (char *p = buf; p && *p; ) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *next = nl ? nl + 1 : NULL;
-
-        char *f[7];
-        int nf = 0;
-        f[nf++] = p;
-        for (char *q = p; *q && nf < 7; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-
-        if (nf >= 4 && !strcmp(f[0], name)) {
-            unsigned long u = 0, g = 0;   /* 失败即报错：裸 strtoul 读不出东西给 0，0 是 root */
-            if (parse_uint(f[2], 0xfffffffeUL, &u) < 0 ||
-                parse_uint(f[3], 0xfffffffeUL, &g) < 0) return -EINVAL;
-            *uid = (uid_t)u; *gid = (gid_t)g;
-            return 0;
-        }
-        p = next;
-    }
-    return -ENOENT;
-}
-static int lookup_group(const char *name, gid_t *gid)
-{
-#ifdef HINIT_USE_NSS
-    struct group gr, *gres = NULL;
-    char gbuf[4096];
-    if (getgrnam_r(name, &gr, gbuf, sizeof gbuf, &gres) == 0 && gres) {
-        *gid = gr.gr_gid;
-        return 0;
-    }
-#endif
-    char buf[65536];
-    const int n = prim_read_file("/etc/group", buf, sizeof buf);
-    if (n <= 0) return -ENOENT;
-
-    for (char *p = buf; p && *p; ) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *next = nl ? nl + 1 : NULL;
-
-        char *f[4];
-        int nf = 0;
-        f[nf++] = p;
-        for (char *q = p; *q && nf < 4; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-
-        if (nf >= 3 && !strcmp(f[0], name)) {
-            unsigned long g = 0;   /* 解析失败必须报错，0 是 root 组 */
-            if (parse_uint(f[2], 0xfffffffeUL, &g) < 0) return -EINVAL;
-            *gid = (gid_t)g;
-            return 0;
-        }
-        p = next;
-    }
-    return -ENOENT;
-}
-/* socket-uid / socket-gid 的解析：数字直接用，名字查库。
- * 数字不查 —— 一个还没创建的用户 id 也可以预先 chown，
- * 这在装包时（用户由 postinst 建）是必需的。 */
-static int svc_lookup_id(const char *v, int is_uid, uid_t *uid, gid_t *gid)
-{
-    if (!v || !*v) return -EINVAL;
-
-    unsigned long n = 0;
-    if (parse_uint(v, 0xfffffffeUL, &n) == 0) {
-        if (is_uid) *uid = (uid_t)n; else *gid = (gid_t)n;
-        return 0;   /* 数字 uid 拿不到主组，交给调用方决定（socket-gid 缺省 -1） */
-    }
-    if (is_uid) {
-        uid_t u = 0; gid_t g = (gid_t)-1;
-        if (lookup_user(v, &u, &g) < 0) return -ENOENT;
-        *uid = u;
-        if (gid && *gid == (gid_t)-1) *gid = g;
-        return 0;
-    }
-    return lookup_group(v, gid);
-}
-
-
-/* 走的是哪条后端。启动时打一行 —— 和 cgroup 降级同一个原则：
- * "用了哪条路"必须能读出来，不能靠猜你这次编的是静态还是动态。 */
-const char *svc_id_backend(void)
-{
-#ifdef HINIT_USE_NSS
-    return "nss";
-#else
-    return "file";
-#endif
-}
 
 void svc_prepare(service_t *s)
 {
@@ -323,6 +203,56 @@ void cfg_build_envp(config_t *cfg, int idx)
  * 其余直接进 dep 列表。空值算错 —— "depends-on =" 写成空，本意是"没有依赖"，
  * 那就别写这一行；把空当真会让人以为写了就算数。
  */
+/* rlimit 的一个值：十进制或 unlimited。unlimited 编码成 -2（rlim_t 里就是
+ * RLIM_INFINITY），-1 留给"没配" —— 两者必须分开，否则"我要无限"
+ * 和"我不管"在子进程里变成同一件事。 */
+static int rlim_value(const char *t, const char *key, const char *which,
+                      const char *fname, int lineno, char *err, size_t errlen, long *out)
+{
+    if (!strcmp(t, "unlimited")) { *out = -2; return 0; }
+    char *e = NULL;
+    const long x = strtol(t, &e, 10);
+    if (!e || *e != '\0' || x < 0) {
+        perr(err, errlen, fname, lineno, "%s 的 %s 非法 '%s'", key, which, t);
+        return -EINVAL;
+    }
+    *out = x;
+    return 0;
+}
+
+/* soft[:hard]，只写一个则两者相同 —— 和 rlimit-nofile 同一套写法。
+ * 抽成函数是因为三个键共用；三份复制会各自长歪，这套东西已经有
+ * 一次"单位搞反"的先例了。 */
+static int parse_rlim_pair(const char *v, const char *key, long rl[2],
+                           const char *fname, int lineno, char *err, size_t errlen)
+{
+    char soft[32];
+    const char *hard = NULL;
+    const char *colon = strchr(v, ':');
+    const size_t slen = colon ? (size_t)(colon - v) : strlen(v);
+    if (slen == 0 || slen >= sizeof soft) {
+        perr(err, errlen, fname, lineno, "%s 格式：soft[:hard]", key);
+        return -EINVAL;
+    }
+    memcpy(soft, v, slen);
+    soft[slen] = '\0';
+    if (colon && colon[1]) hard = colon + 1;
+
+    long a2;
+    if (rlim_value(soft, key, "soft", fname, lineno, err, errlen, &a2) < 0)
+        return -EINVAL;
+    long b2 = a2;
+    if (hard && rlim_value(hard, key, "hard", fname, lineno, err, errlen, &b2) < 0)
+        return -EINVAL;
+    if (b2 != -2 && a2 != -2 && b2 < a2) {
+        perr(err, errlen, fname, lineno, "%s 的 hard 小于 soft", key);
+        return -EINVAL;
+    }
+    rl[0] = a2;
+    rl[1] = b2;
+    return 0;
+}
+
 static int parse_deps(config_t *cfg, int idx, service_t *s, const char *key,
                       const char *v, const char *fname, int lineno,
                       char *err, size_t errlen)
@@ -464,6 +394,18 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->oom_adj          = INT_MIN;
     s->nofile_soft      = -1;
     s->nofile_hard      = -1;
+    /* 三项 rlimit 和 ioprio 的哨兵只能是负数：core 0 是"禁 core dump"、
+     * ioprio 0 是 none 类，两者都是合法配置，用 0 表示"没配"会让
+     * "我要这样"和"我不管"变成同一件事。 */
+    s->rl_core[0] = s->rl_core[1] = -1;
+    s->rl_data[0] = s->rl_data[1] = -1;
+    s->rl_addr[0] = s->rl_addr[1] = -1;
+    s->ioprio           = -1;
+    s->no_new_privs     = 0;
+    s->log_file         = NULL;
+    s->log_mode         = 0644;
+    s->log_uid          = (uid_t)-1;
+    s->log_gid          = (gid_t)-1;
     /* 依赖计数归这里清：svc_prepare 只重置运行时，不动配置字段，
      * 所以同一个 config_t 反复 cfg_load_dir 时 ndeps/nbef 会往上累加。
      * 真跑不到（每次进程只 load 一次），但 reload 和测试都在反复 load。 */
@@ -606,21 +548,38 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
         }
 
         char *eq = k + strcspn(k, "=:");
+        char *v;
         if (*eq == '\0') {
-            perr(err, errlen, fname, lineno, "缺 '=' 或 ':'");
-            return -EINVAL;
-        }
-        *eq = '\0';
-        lex_rtrim(k);
-        /* "key += value" 里的加号只是被接受，不改变行为：我们的 '=' 本来就是
-         * 追加（同名多行叠加成一条列表），没有 dinit 那种"覆盖"语义。
-         * 写 += 的人要的是追加，给他追加。 */
-        {
+            /* 无值键。dinit 里有一批（no-new-privs、smooth-recovery、
+             * runs-on-console …），语义是"写出来就等于打开"，没有值可给。
+             * 这里不再要求 '=' —— 要求了，这批键就一条都写不了。
+             *
+             * 有值键配到空串是另一回事：它会在各自的解析里报错
+             * （command 空串被 lex_split 拒、rlimit 空串被格式检查拒），
+             * 不会静默变成"跑一个空命令"这种状态。 */
+            lex_rtrim(k);
+            /* 无值键的键名里不可能有空白。有空白说明这行本意是
+             * "key value"，只是漏了分隔符 —— 这时报"缺 '=' 或 ':'"
+             * 比报"未知键 'type process'"有用：后者让人以为自己写了个
+             * 不存在的键，其实是少打了个等号。 */
+            for (const char *q = k; *q; q++) {
+                if (*q == ' ' || *q == '\t') {
+                    perr(err, errlen, fname, lineno, "缺 '=' 或 ':'");
+                    return -EINVAL;
+                }
+            }
+            v = eq;                  /* 指向行尾的 ' ' */
+        } else {
+            *eq = '\0';
+            lex_rtrim(k);
+            /* "key += value" 里的加号只是被接受，不改变行为：我们的 '='
+             * 本来就是追加（同名多行叠加成一条列表），没有 dinit 那种
+             * "覆盖"语义。写 += 的人要的是追加，给他追加。 */
             const size_t kl = strlen(k);
             if (kl && k[kl - 1] == '+') { k[kl - 1] = '\0'; lex_rtrim(k); }
+            v = lex_lead(eq + 1);
+            lex_rtrim(v);
         }
-        char *v = lex_lead(eq + 1);
-        lex_rtrim(v);
 
         if (!strcmp(k, "type")) {
             if (!strcmp(v, "process"))       s->type = ST_PROCESS;
@@ -967,6 +926,104 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             s->nofile_soft = a;
             s->nofile_hard = b;
 
+        } else if (!strcmp(k, "rlimit-core")) {
+            if (parse_rlim_pair(v, k, s->rl_core, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+        } else if (!strcmp(k, "rlimit-data")) {
+            if (parse_rlim_pair(v, k, s->rl_data, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+        } else if (!strcmp(k, "rlimit-addrspace")) {
+            if (parse_rlim_pair(v, k, s->rl_addr, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+
+        } else if (!strcmp(k, "no-new-privs")) {
+            /* dinit 里这是裸键（没有值）。裸写时 v 是空串，按"打开"处理；
+             * 写成 = no/false 也能明确关掉，省得"想关只能删行"。
+             * 不认识的值报错 —— 静默当成 no 会让一条安全配置看起来生效了
+             * 而实际没生效，这是这类键最坏的失败形态。 */
+            if (v[0] == '\0' || !strcmp(v, "yes") || !strcmp(v, "true"))
+                s->no_new_privs = 1;
+            else if (!strcmp(v, "no") || !strcmp(v, "false"))
+                s->no_new_privs = 0;
+            else {
+                perr(err, errlen, fname, lineno,
+                     "no-new-privs 是无值键，或写 yes/true/no/false，得到 '%s'", v);
+                return -EINVAL;
+            }
+
+        } else if (!strcmp(k, "ioprio")) {
+            /* none | idle | realtime:PRIO | best-effort:PRIO，PRIO 0..7。
+             * dinit 的取值表照抄，一个不多一个不少。 */
+            int cls = -1, dat = 0;
+            if (!strcmp(v, "none"))                                      cls = 0;
+            else if (!strcmp(v, "idle"))                                 cls = HINIT_IOPRIO_CLASS_IDLE;
+            else if (!strncmp(v, "realtime:", 9))                        cls = HINIT_IOPRIO_CLASS_RT;
+            else if (!strncmp(v, "best-effort:", 12))                    cls = HINIT_IOPRIO_CLASS_BE;
+            if (cls < 0) {
+                perr(err, errlen, fname, lineno,
+                     "ioprio 只接受 none|idle|realtime:PRIO|best-effort:PRIO，得到 '%s'", v);
+                return -EINVAL;
+            }
+            const char *pp = strchr(v, ':');
+            if (pp) {
+                char *e4 = NULL;
+                const long dv = strtol(pp + 1, &e4, 10);
+                if (!e4 || *e4 != '\0' || dv < 0 || dv > 7) {
+                    perr(err, errlen, fname, lineno, "ioprio 的 PRIO 要 0..7，得到 '%s'", pp + 1);
+                    return -EINVAL;
+                }
+                dat = (int)dv;
+            }
+            s->ioprio = (cls == 0) ? 0 : HINIT_IOPRIO_PRIO_VALUE(cls, dat);
+
+        } else if (!strcmp(k, "log-type")) {
+            /* file | buffer | pipe | none。pipe 明确拒绝而不是悄悄当 journal：
+             * 那是"把日志交给另一个服务消费"的一整套模型（consumer-of），
+             * 没实现就说没实现 —— 静默降级等于宣称了一件没发生的事。 */
+            if (!strcmp(v, "file"))        s->out_mode = OUT_FILE;
+            else if (!strcmp(v, "none"))   s->out_mode = OUT_DISCARD;
+            else if (!strcmp(v, "buffer")) s->out_mode = OUT_JOURNAL;
+            else if (!strcmp(v, "pipe")) {
+                perr(err, errlen, fname, lineno,
+                     "log-type = pipe 还没实现（那需要 consumer-of 那套日志服务模型），"
+                     "先用 file");
+                return -EINVAL;
+            } else {
+                perr(err, errlen, fname, lineno,
+                     "log-type 只接受 file|buffer|none，得到 '%s'", v);
+                return -EINVAL;
+            }
+
+        } else if (!strcmp(k, "logfile")) {
+            if (strlen(v) >= sizeof cfg->logfile[idx]) {
+                perr(err, errlen, fname, lineno, "logfile 路径太长");
+                return -EINVAL;
+            }
+            memcpy(cfg->logfile[idx], v, strlen(v) + 1);
+            s->log_file = cfg->logfile[idx];
+
+        } else if (!strcmp(k, "logfile-permissions")) {
+            char *e5 = NULL;
+            const unsigned long m = strtoul(v, &e5, 8);
+            if (!e5 || *e5 != '\0' || m > 07777UL) {
+                perr(err, errlen, fname, lineno,
+                     "logfile-permissions 要八进制权限（如 0640），得到 '%s'", v);
+                return -EINVAL;
+            }
+            s->log_mode = (unsigned)m;
+
+        } else if (!strcmp(k, "logfile-uid") || !strcmp(k, "logfile-gid")) {
+            const int is_uid = (k[9] == 'u');
+            uid_t u = (uid_t)-1;
+            gid_t g = (gid_t)-1;
+            if (svc_lookup_id(v, is_uid, &u, &g) < 0) {
+                perr(err, errlen, fname, lineno,
+                     "%s 找不到 '%s'（查 /etc/passwd、/etc/group，或写数字）", k, v);
+                return -EINVAL;
+            }
+            if (is_uid) s->log_uid = u;
+            else        s->log_gid = g;
+
         } else if (!strcmp(k, "smooth-recovery")) {
             if (!strcmp(v, "yes") || !strcmp(v, "true"))       s->smooth = 1;
             else if (!strcmp(v, "no") || !strcmp(v, "false"))  s->smooth = 0;
@@ -1170,61 +1227,6 @@ int cfg_parse(config_t *cfg, int idx, const char *name, const char *body,
     return parse_body(cfg, idx, name, body, NULL, NULL, 0, &ctx, err, errlen);
 }
 
-/* 目录依赖：每个文件名算一条依赖，文件内容不看（空文件、符号链接都行）。
- *
- * 和 conf 里手写的依赖合进同一个列表，靠 dep_from_dir 记住来源 ——
- * 出错时处理不一样：目录里的条目消失是常态（包卸载），手写的名字消失是笔误。
- * 目录打不开直接跳过：没装包就没有这个目录，这不是错误。
- */
-static void load_dep_dirs(config_t *cfg, int idx, const char *dir)
-{
-    service_t *s = &cfg->svcs[idx];
-
-    for (int slot = 0; slot < cfg->ndepdir[idx]; slot++) {
-        if (cfg->depdir[idx][slot][0] == '\0') continue;
-        static const dep_kind_t slot_kind[3] = { DT_REQUIRES, DT_WAITS, DT_MILESTONE };
-        const dep_kind_t kind = slot_kind[slot];
-
-        char path[512];
-        const char *p = cfg->depdir[idx][slot];
-        if (p[0] == '/') snprintf(path, sizeof path, "%s", p);
-        else             snprintf(path, sizeof path, "%s/%s", dir, p);
-
-        DIR *d = opendir(path);
-        if (!d) continue;
-
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            const char *nm = de->d_name;
-            if (nm[0] == '.') continue;              /* . / .. / 隐藏文件 */
-            if (strlen(nm) >= CFG_MAX_NAME) continue;
-
-            int ok = 1;
-            for (const char *q = nm; *q; q++) {
-                const char c = *q;
-                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
-                    { ok = 0; break; }
-            }
-            if (!ok) continue;                       /* 包里留下的垃圾文件名 */
-            if (s->ndeps >= CFG_MAX_DEPS) break;     /* 满 8 条，多的不看 */
-
-            int dup = 0;
-            for (int i = 0; i < s->ndeps; i++)
-                if (!strcmp(s->dep_names[i], nm)) { dup = 1; break; }
-            if (dup) continue;
-
-            snprintf(cfg->depstr[idx][s->ndeps], CFG_MAX_NAME, "%.*s",
-                     CFG_MAX_NAME - 1, nm);
-            s->dep_names[s->ndeps]    = cfg->depstr[idx][s->ndeps];
-            s->dep_kind[s->ndeps]     = kind;
-            s->dep_from_dir[s->ndeps] = 1;
-            s->ndeps++;
-        }
-        closedir(d);
-    }
-}
-
 int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
 {
     cfg->n     = 0;
@@ -1283,7 +1285,7 @@ int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
             closedir(d);
             return -EINVAL;
         }
-        load_dep_dirs(cfg, cfg->n, dir);
+        cfg_load_dep_dirs(cfg, cfg->n, dir);
         cfg->n++;
     }
 

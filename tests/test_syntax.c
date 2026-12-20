@@ -6,6 +6,7 @@
  * 当成三个参数，不报错也不生效，日志里什么都看不出来。 */
 #include <signal.h>
 #include "svc/svcdef.h"
+#include "core/prim.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -156,6 +157,85 @@ static void t_dinit_values(void)
     OK(cfg.svcs[0].run_user[0] == '\0');
 }
 
+/* 新补的六组键。重点不是"能解析"，是三个容易静默出错的点：
+ *   1. rlimit-core = 0 是"禁 core dump"，不能被当成"没配"；
+ *   2. unlimited 编码成 -2，和 -1（没配）必须分开；
+ *   3. no-new-privs 是裸键，写错值必须报错而不是当 no ——
+ *      一条安全配置看起来生效了而没生效，是最坏的失败形态。 */
+static void t_limits_keys(void)
+{
+    static config_t cfg;
+    char err[256] = "";
+    const char *pre = "type = process\ncommand = /bin/true\n";
+
+    /* core = 0：0 是合法配置，哨兵只能是 -1 */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\nrlimit-core = 0\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].rl_core[0] == 0 && cfg.svcs[0].rl_core[1] == 0);
+
+    /* 没配就是 -1，不能是 0 */
+    OK(cfg_parse(&cfg, 0, "r", pre, err, sizeof err) == 0);
+    OK(cfg.svcs[0].rl_core[0] == -1 && cfg.svcs[0].rl_data[0] == -1 &&
+       cfg.svcs[0].rl_addr[0] == -1);
+    OK(cfg.svcs[0].ioprio == -1);
+
+    /* soft:hard */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\nrlimit-data = 100:200\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].rl_data[0] == 100 && cfg.svcs[0].rl_data[1] == 200);
+
+    /* unlimited 是 -2，不是 -1 */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\nrlimit-addrspace = unlimited\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].rl_addr[0] == -2 && cfg.svcs[0].rl_addr[1] == -2);
+
+    /* hard < soft 拒 */
+    OK(cfg_parse(&cfg, 0, "r", "type = process\ncommand = /bin/t\nrlimit-data = 200:100\n",
+                 err, sizeof err) < 0);
+
+    /* no-new-privs：裸键 = 开 */
+    OK(cfg_parse(&cfg, 0, "n", "type = process\ncommand = /bin/t\nno-new-privs\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].no_new_privs == 1);
+    OK(cfg_parse(&cfg, 0, "n", "type = process\ncommand = /bin/t\nno-new-privs = no\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].no_new_privs == 0);
+    /* 写错值必须报错，不能静默当 no */
+    OK(cfg_parse(&cfg, 0, "n", "type = process\ncommand = /bin/t\nno-new-privs = maybe\n",
+                 err, sizeof err) < 0);
+
+    /* ioprio */
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\nioprio = idle\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].ioprio == HINIT_IOPRIO_PRIO_VALUE(3, 0));
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\nioprio = best-effort:4\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].ioprio == HINIT_IOPRIO_PRIO_VALUE(2, 4));
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\nioprio = best-effort:8\n",
+                 err, sizeof err) < 0);
+    OK(cfg_parse(&cfg, 0, "i", "type = process\ncommand = /bin/t\nioprio = rt:1\n",
+                 err, sizeof err) < 0);
+
+    /* log-type / logfile */
+    OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\n"
+                 "log-type = file\nlogfile = /var/log/x.log\nlogfile-permissions = 0600\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].out_mode == OUT_FILE);
+    OK(cfg.svcs[0].log_file && !strcmp(cfg.svcs[0].log_file, "/var/log/x.log"));
+    OK(cfg.svcs[0].log_mode == 0600);
+
+    /* 默认 0644，路径为空 */
+    OK(cfg_parse(&cfg, 0, "l", pre, err, sizeof err) == 0);
+    OK(cfg.svcs[0].log_file == NULL && cfg.svcs[0].log_mode == 0644);
+
+    OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = none\n",
+                 err, sizeof err) == 0);
+    OK(cfg.svcs[0].out_mode == OUT_DISCARD);
+    /* pipe 还没实现，必须明确报错而不是悄悄当 journal */
+    OK(cfg_parse(&cfg, 0, "l", "type = process\ncommand = /bin/t\nlog-type = pipe\n",
+                 err, sizeof err) < 0);
+}
+
 static void t_duration(void)
 {
     static config_t cfg;
@@ -235,6 +315,7 @@ int main(void)
     t_env_quoted();
     t_duration();
     t_dinit_values();
+    t_limits_keys();
     t_name_suffix();
 
     printf("syntax: %d checks, %d failed\n", checks, fails);

@@ -34,6 +34,11 @@ typedef enum {
     OUT_JOURNAL = 0,
     OUT_INHERIT,
     OUT_DISCARD,
+    /* dinit 的 log-type=file：写到 logfile 指定的文件，追加模式。
+     * 和 journal 的区别不是"存哪"，而是谁负责轮转 —— 交给 logrotate，
+     * 这里只负责 append，永远不 truncate：重启会擦掉上次崩溃前那几行，
+     * 而那正是最该留的。 */
+    OUT_FILE,
 } out_mode_t;
 
 #define HINIT_LOG_DIR  "/run/hinit"
@@ -227,6 +232,14 @@ typedef struct service {
      * 它本身不是 socket activation（连接到来不会拉起服务）——
      * 它保证的是"客户端在服务准备好 accept 之前就能连上"，
      * 连接排在内核 backlog 里，服务起来后一次收走。dinit 文档也这么说。 */
+    /* log-type=file 的落点。NULL = 没有（默认走 journal）。
+     * 属主/权限只在首次创建时生效，已有文件不 chmod —— 一个 init 不该
+     * 在开机时悄悄改掉别人正在写的日志的权限。 */
+    const char *log_file;
+    unsigned    log_mode;           /* 八进制，默认 0644 */
+    uid_t       log_uid;
+    gid_t       log_gid;
+
     const char *sock_path;
     unsigned    sock_mode;          /* 八进制权限，默认 0666 */
     uid_t       sock_uid;           /* (uid_t)-1 = 跟着 hinit 所有者的用户 */
@@ -273,6 +286,20 @@ typedef struct service {
     int         oom_adj;           /* 同上 */
     long        nofile_soft;       /* -1 = 不设 */
     long        nofile_hard;       /* -1 = 跟 soft 一样 */
+
+    /* dinit 的 rlimit-core / rlimit-data / rlimit-addrspace。
+     * 各一对 soft/hard，-1 = 没配；解析期把"只写一个值"展开成 soft == hard。
+     * core 特别提一句：0 是合法配置（禁 core dump），所以哨兵只能用 -1。 */
+    long        rl_core[2];
+    long        rl_data[2];
+    long        rl_addr[2];
+
+    /* no-new-privs。run-as 只决定"我是谁"，挡不住服务里跑一个 setuid
+     * 程序把权限提回去；这条补的是后者，两者合起来才是完整的降权。 */
+    int         no_new_privs;
+
+    /* ioprio，编码见 prim.h 的 HINIT_IOPRIO_*；-1 = 没配。 */
+    int         ioprio;
     unsigned long pids_limit;
     double      cpus;
     /* 配额是否真的生效了：位图，1 = pids, 2 = cpu。
@@ -356,6 +383,7 @@ typedef struct {
     char  pidfile[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  chainto[CFG_MAX_ARG_LEN];
     char  sockpath[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
+    char  logfile [CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  befstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
     char *envp  [CFG_MAX_SERVICES][CFG_MAX_ENV + 4];   /* 默认 3 + 配置 8 + NULL */
 
@@ -386,6 +414,11 @@ int cfg_resolve(config_t *cfg, char *err, size_t errlen);
 /* 解析 dir 下所有 *.conf（末尾会自动 cfg_resolve）。
  * 目录不存在 → 0 个服务；任一文件失败 → 报错并带文件名。 */
 int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen);
+
+/* 读 depends-on.d / waits-for.d / depends-ms.d 三个目录，每个文件名算一条
+ * 依赖。住在 svcdeps.c：它和依赖解析是同一个变更理由，而 svcdef.c 顶到
+ * 单文件上限了。 */
+void cfg_load_dep_dirs(config_t *cfg, int idx, const char *dir);
 
 /* ==================== v0.1 内置表（无 /etc/hinit.d 时用） ==================== */
 service_t *services_builtin(int *out_n);

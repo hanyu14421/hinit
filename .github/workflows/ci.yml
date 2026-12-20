@@ -615,6 +615,59 @@ jobs:
           sudo grep -q "run-as 在 /etc/passwd 里找不到" /tmp/rasbad/out \
             || { echo "::error::run-as 指向不存在的用户时没有拒绝启动"; exit 1; }
 
+      # 新加的四组键：rlimit-core/data、no-new-privs、ioprio、log-type=file。
+      # 这一条的判据全部来自服务进程自己读 /proc，不看 hinit 的日志 ——
+      # "我设置成功了"和"它真的按这个跑了"是两件事，只有后者算数。
+      # rlimit 只能降不能升，所以普通用户跑就够了，不需要 sudo。
+      - name: rlimit / no-new-privs / ioprio / logfile 必须真的落地
+        run: |
+          rm -rf /tmp/lk && mkdir -p /tmp/lk/etc/hinit.d
+          cat > /tmp/lk/p.sh <<'EOS'
+          #!/bin/sh
+          {
+            grep NoNewPrivs /proc/self/status
+            grep "Max data size" /proc/self/limits
+            grep "Max core file size" /proc/self/limits
+            if [ -r /proc/self/ioprio ]; then echo "ioprio $(cat /proc/self/ioprio)"
+            else echo "ioprio n/a"; fi
+          } > /tmp/lk/out
+          EOS
+          chmod +x /tmp/lk/p.sh
+          cat > /tmp/lk/etc/hinit.d/p.conf <<'EOS'
+          type = oneshot
+          command = /tmp/lk/p.sh
+          rlimit-core = 0
+          rlimit-data = 104857600
+          no-new-privs
+          ioprio = best-effort:4
+          log-type = file
+          logfile = /tmp/lk/svc.log
+          logfile-permissions = 0640
+          EOS
+          set +e
+          HINIT_DIR=/tmp/lk/etc/hinit.d HINIT_CTL_PATH=/tmp/lk/h.sock \
+            HINIT_LOG_DIR=/tmp/lk/log /usr/bin/timeout 8 ./build/hinit --container \
+            > /tmp/lk/h.out 2>&1
+          set -e
+          cat /tmp/lk/h.out
+          echo "--- 服务进程自己看到的"
+          cat /tmp/lk/out
+          echo "--- logfile"
+          ls -l /tmp/lk/svc.log; cat /tmp/lk/svc.log
+
+          grep -q "NoNewPrivs:.1" /tmp/lk/out \
+            || { echo "::error::no-new-privs 没生效"; exit 1; }
+          test "$(grep 'Max core file size' /tmp/lk/out | awk '{print $5}')" = "0" \
+            || { echo "::error::rlimit-core 没生效"; exit 1; }
+          test "$(grep 'Max data size' /tmp/lk/out | awk '{print $4}')" = "104857600" \
+            || { echo "::error::rlimit-data 没生效（期望 104857600）"; exit 1; }
+          grep -q "ioprio 16388" /tmp/lk/out \
+            || { echo "::error::ioprio 没生效（期望 best-effort:4 = 16388）"; exit 1; }
+          test -f /tmp/lk/svc.log \
+            || { echo "::error::log-type=file 没建文件"; exit 1; }
+          test "$(stat -c %a /tmp/lk/svc.log)" = "640" \
+            || { echo "::error::logfile-permissions 没生效"; exit 1; }
+
       # 非 init 入口的身份前提是"我不是 child_reaper"。真 PID 1 传 --container
       # 等于用这个入口绕开 init 入口的 /proc 检查，必须在分派前就拒掉。
       - name: PID 1 传 --container 必须被拒绝

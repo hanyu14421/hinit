@@ -22,7 +22,17 @@ enum {
     PRIM_OUT_NONE = 0,   /* 不重定向 */
     PRIM_OUT_PIPE,       /* 建管道，读端经 out_rd 交回 */
     PRIM_OUT_NULL,       /* /dev/null */
+    PRIM_OUT_FILE,       /* 追加写 log_path（dinit 的 log-type=file） */
 };
+
+/* ioprio 的编码：内核 ABI 是 class << 13 | data，从 2.6.13 起没变过。
+ * 不 include <linux/ioprio.h>：那是 uapi 头，PID 1 不该为了三个常量
+ * 去依赖一份和 libc 头可能打架的内核头。 */
+#define HINIT_IOPRIO_CLASS_NONE 0
+#define HINIT_IOPRIO_CLASS_RT   1   /* dinit 的 realtime: */
+#define HINIT_IOPRIO_CLASS_BE   2   /* dinit 的 best-effort: */
+#define HINIT_IOPRIO_CLASS_IDLE 3
+#define HINIT_IOPRIO_PRIO_VALUE(c, d) (((c) << 13) | ((d) & 0x1fff))
 
 /* envp: NULL = 继承 hinit 的 environ（PID 1 下几乎是空的，只给内置表用）。 */
 WUR int prim_spawn(char *const argv[], char *const envp[], const char *join_file,
@@ -56,7 +66,32 @@ typedef struct {
      * 任何按 systemd 协议写的服务（nginx、多数网络守护进程）都拿不到它。 */
     int         listen_fd;
     const char *listen_name;   /* LISTEN_FDNAMES 的值，通常是服务名 */
+
+    /* 额外 rlimit：下标 0=core 1=data 2=addrspace，-1 = 不设。
+     * 成对存放 —— 解析期已经把"只写一个值"展开成 soft == hard，
+     * 这里不再区分"只给了 soft"这种情况。 */
+    long        rl_soft[3];
+    long        rl_hard[3];
+
+    /* no-new-privs：一次 prctl。降权只挡住"我是谁"，挡不住
+     * "服务里跑一个 setuid 程序把权限拿回来"，这条补的是后者。 */
+    int         no_new_privs;
+
+    /* 已编码的 ioprio 值，-1 = 不设。 */
+    int         ioprio;
+
+    /* 日志写文件。out_mode == PRIM_OUT_FILE 时才看。
+     * mode 只在创建时生效；uid/gid 为 -1 表示不改属主。 */
+    const char *log_path;
+    unsigned    log_mode;
+    uid_t       log_uid;
+    gid_t       log_gid;
 } spawn_opts_t;
+
+/* 全哨兵的 spawn_opts。所有调用点必须从这里起步，不能写 {0} ——
+ * uid 0 是 root、rlimit 0 是"禁 core dump"、ioprio 0 是"none" 类，
+ * 把"没配"清成 0 会让这几项从"不管"变成"明确要求"。 */
+spawn_opts_t spawn_opts_blank(void);
 
 /* 顺序在子进程里是有意的：先设要特权的项（nice / oom / rlimit），
  * 再投名状（写 cgroup.procs 要 root），最后降权、chdir、exec。

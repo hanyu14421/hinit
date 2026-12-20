@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -73,6 +74,24 @@ static int fill_groups_local(const char *user, gid_t base)
 }
 #endif
 
+spawn_opts_t spawn_opts_blank(void)
+{
+    spawn_opts_t o;
+    memset(&o, 0, sizeof o);
+    o.uid = (uid_t)-1;
+    o.gid = (gid_t)-1;
+    o.nice = SPAWN_INT_UNSET;
+    o.oom_adj = SPAWN_INT_UNSET;
+    o.nofile_soft = -1;
+    o.nofile_hard = -1;
+    o.listen_fd = -1;
+    o.ioprio = -1;
+    o.log_uid = (uid_t)-1;
+    o.log_gid = (gid_t)-1;
+    for (int i = 0; i < 3; i++) { o.rl_soft[i] = -1; o.rl_hard[i] = -1; }
+    return o;
+}
+
 static int child_limits(const spawn_opts_t *o)
 {
     if (o->nice != SPAWN_INT_UNSET &&
@@ -96,6 +115,36 @@ static int child_limits(const spawn_opts_t *o)
         rl.rlim_max = (rlim_t)(o->nofile_hard >= 0 ? o->nofile_hard : o->nofile_soft);
         if (setrlimit(RLIMIT_NOFILE, &rl) < 0) return errno;
     }
+
+    /* 其余三项 rlimit。dinit 的 rlimit-core / rlimit-data / rlimit-addrspace。
+     * 逐项设，不是"一次设一组" —— 只配了 core 的服务不该顺带把 data 改成 0。
+     * 哨兵是 -1 而不是 0：core 0 是"禁 core dump"，运维真的会这么配，
+     * 用 0 表示"没配"会让"我要禁"和"我不管"变成同一件事。 */
+    static const int which[3] = { RLIMIT_CORE, RLIMIT_DATA, RLIMIT_AS };
+    for (int i = 0; i < 3; i++) {
+        /* -1 是"没配"，-2 是 unlimited。判据必须写着 == -1：
+         * 写成 < 0 会把 unlimited（-2）当成"没配"直接跳过 ——
+         * 一个 rlimit-addrspace = unlimited 的服务会被悄悄限成默认值，
+         * 而且日志里什么都不会出现。 */
+        if (o->rl_soft[i] == -1) continue;
+        struct rlimit rl2;
+        rl2.rlim_cur = (rlim_t)o->rl_soft[i];
+        rl2.rlim_max = (rlim_t)(o->rl_hard[i] != -1 ? o->rl_hard[i] : o->rl_soft[i]);
+        if (setrlimit(which[i], &rl2) < 0) return errno;
+    }
+
+    /* ioprio 要 CAP_SYS_ADMIN 才能设 realtime 类，best-effort 不要特权。
+     * 一律放在降权之前设：降权之后再调，realtime 那档就只剩 EPERM。 */
+    if (o->ioprio >= 0) {
+        if (syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, o->ioprio) < 0)
+            return errno;
+    }
+
+    /* no-new-privs 必须早于 exec，也早于降权：它锁的是"从此不再获得新特权"，
+     * 降权本身不需要特权，所以放在前面不会误伤，而且即使降权那步失败，
+     * 这个锁也已经落下了。 */
+    if (o->no_new_privs && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        return errno;
 
     /* 降权放最后一步，上面几项都要特权，降完就再也改不回来。
      * 清附加组不能省：只 setuid 的话，进程还留在 root 的组里，
@@ -268,6 +317,19 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
             (void)dup2(outw, STDOUT_FILENO);
             (void)dup2(outw, STDERR_FILENO);
             if (outw > STDERR_FILENO) close(outw);
+        } else if (out_mode == PRIM_OUT_FILE) {
+            /* 追加打开：服务的日志跨重启要连续，truncate 等于每次重启
+             * 把上一次崩溃前的最后几行擦掉 —— 那正是最该留着的那几行。 */
+            int lf = open(o->log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC,
+                          (mode_t)(o->log_mode & 07777));
+            if (lf < 0) _exit(127);
+            /* 属主改不了就继续：一个 root 能写、服务读不了权限的日志，
+             * 比"服务因为改不了属主而起不来"要好。这条不是安全边界。 */
+            if (o->log_uid != (uid_t)-1 || o->log_gid != (gid_t)-1)
+                (void)!fchown(lf, o->log_uid, o->log_gid);
+            (void)dup2(lf, STDOUT_FILENO);
+            (void)dup2(lf, STDERR_FILENO);
+            if (lf > STDERR_FILENO) close(lf);
         } else if (out_mode == PRIM_OUT_NULL) {
             int dn = open("/dev/null", O_WRONLY);
             if (dn >= 0) {

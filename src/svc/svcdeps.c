@@ -1,5 +1,6 @@
 #include "svc/svcdef.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -194,4 +195,59 @@ int cfg_resolve(config_t *cfg, char *err, size_t errlen)
     /* 无环之后才能重排：DFS 遇到环会提前返回，此时表是半成品 */
     topo_sort(cfg);
     return 0;
+}
+
+/* 目录依赖：每个文件名算一条依赖，文件内容不看（空文件、符号链接都行）。
+ *
+ * 和 conf 里手写的依赖合进同一个列表，靠 dep_from_dir 记住来源 ——
+ * 出错时处理不一样：目录里的条目消失是常态（包卸载），手写的名字消失是笔误。
+ * 目录打不开直接跳过：没装包就没有这个目录，这不是错误。
+ */
+void cfg_load_dep_dirs(config_t *cfg, int idx, const char *dir)
+{
+    service_t *s = &cfg->svcs[idx];
+
+    for (int slot = 0; slot < cfg->ndepdir[idx]; slot++) {
+        if (cfg->depdir[idx][slot][0] == '\0') continue;
+        static const dep_kind_t slot_kind[3] = { DT_REQUIRES, DT_WAITS, DT_MILESTONE };
+        const dep_kind_t kind = slot_kind[slot];
+
+        char path[512];
+        const char *p = cfg->depdir[idx][slot];
+        if (p[0] == '/') snprintf(path, sizeof path, "%s", p);
+        else             snprintf(path, sizeof path, "%s/%s", dir, p);
+
+        DIR *d = opendir(path);
+        if (!d) continue;
+
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            const char *nm = de->d_name;
+            if (nm[0] == '.') continue;              /* . / .. / 隐藏文件 */
+            if (strlen(nm) >= CFG_MAX_NAME) continue;
+
+            int ok = 1;
+            for (const char *q = nm; *q; q++) {
+                const char c = *q;
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+                    { ok = 0; break; }
+            }
+            if (!ok) continue;                       /* 包里留下的垃圾文件名 */
+            if (s->ndeps >= CFG_MAX_DEPS) break;     /* 满 8 条，多的不看 */
+
+            int dup = 0;
+            for (int i = 0; i < s->ndeps; i++)
+                if (!strcmp(s->dep_names[i], nm)) { dup = 1; break; }
+            if (dup) continue;
+
+            snprintf(cfg->depstr[idx][s->ndeps], CFG_MAX_NAME, "%.*s",
+                     CFG_MAX_NAME - 1, nm);
+            s->dep_names[s->ndeps]    = cfg->depstr[idx][s->ndeps];
+            s->dep_kind[s->ndeps]     = kind;
+            s->dep_from_dir[s->ndeps] = 1;
+            s->ndeps++;
+        }
+        closedir(d);
+    }
 }
