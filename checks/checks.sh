@@ -151,6 +151,18 @@ if [ -d src ] && [ -f src/core/state.c ]; then
   if [ -n "$MISS" ]; then fail "理由没有产生路径:$MISS"; else pass "每个理由都有 state_go 调用点"; fi
 else pass "state.c 不存在，跳过"; fi
 
+# ── C17 重启上限只有一个判据 ───────────────────────────────────────────
+# 坑: 把重启上限从"连续次数"改成"时间窗口内次数"时，只改了 pilot.c 的三处
+#     （普通崩溃 / exec 失败 / smooth 恢复），sched.c 的两个启动超时分支
+#     （S_STARTING 的 scripted、S_UP 的 oneshot）还留着旧写法
+#     `s->restarts > s->restart_max`。
+# 症状: 同一份配置在"普通崩溃"下按窗口计数、在"启动超时"下按连续次数 ——
+#     解析器接受了新语义，运行路径只用了一半。这类"语义分裂"不会报错，
+#     只会让同一份配置在两条路上给出不同结论。
+hr "C17 重启上限只走 pilot_restart_over_limit"
+H=$(src | xargs grep -nE 'restarts[[:space:]]*[<>]=?[[:space:]]*s->restart_max' 2>/dev/null | head -6)
+if [ -n "$H" ]; then fail "绕过统一判据:"; echo "$H"; else pass "判据唯一"; fi
+
 printf '\n=== %d 项命中 ===\n' "$NFAIL"
 [ "$NFAIL" -eq 0 ]
 
