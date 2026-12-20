@@ -10,22 +10,45 @@ on:
 permissions:
   contents: read
 
+# GitHub 的默认 shell 是 `bash -e {0}`，不含 pipefail。所以
+#   meson test ... 2>&1 | tee evidence/test.log
+# 这个 step 的退出码取的是 tee 的 —— 测试挂了、job 还是绿的。
+# 之前所有 evidence 日志都走这条路，等于把判据输出成了摆设。
+# 这跟"集成测试用 except OSError 吞掉 socket.timeout"是同一类假绿，
+# 只是埋在 actions 的默认 shell 里，看 diff 看不出来。
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
 concurrency:
   group: distro-ci-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   chimera:
-    name: chimera / musl / clang only
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: chimera / ${{ matrix.arch }} / musl / clang only
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04,     platform: linux/amd64 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
     steps:
       - uses: actions/checkout@v4
 
       - name: Build and test with the only compiler it has
         run: |
           mkdir -p evidence
-          docker run --rm -v "$PWD:/src" -w /src chimeralinux/chimera:latest sh -euc '
+          # 断言 runner 真的是目标架构：ubuntu-24.04-arm 如果被替换成 qemu 模拟，
+          # "只有 clang" 这个前提还在，但"在真机上跑"这个前提就没了。
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          echo "runner: $(uname -m) / ${{ matrix.platform }}"
+          docker run --rm --platform "${{ matrix.platform }}" -v "$PWD:/src" -w /src \
+            chimeralinux/chimera:latest sh -euc '
+            test "$(uname -m)" = "${{ matrix.arch }}"
+            echo "container: $(uname -m)"
             apk add --no-cache clang meson ninja musl-devel pkgconf
 
             # 这个发行版没有 GNU 工具链。跑得通就说明没有偷偷依赖 gcc。
@@ -66,14 +89,14 @@ jobs:
 
             ./checks/checks.sh .
             ./checks/layers.sh src
-          ' 2>&1 | tee evidence/chimera.log
+          ' 2>&1 | tee "evidence/chimera-${{ matrix.arch }}.log"
 
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chimera-log
-          path: evidence/chimera.log
+          name: chimera-${{ matrix.arch }}-log
+          path: evidence/chimera-${{ matrix.arch }}.log
           if-no-files-found: ignore
 
   distro:
@@ -87,6 +110,12 @@ jobs:
           - { distro: ubuntu,  image: "ubuntu:24.04",               arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
           - { distro: ubuntu,  image: "ubuntu:24.04",               arch: aarch64, libc: glibc, static: false, runner: ubuntu-24.04-arm }
           - { distro: arch,    image: "archlinux:base-devel",       arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
+          # Arch 官方只有 x86_64。aarch64 上那是另一个发行版（Arch Linux ARM），
+          # 没有官方 library 镜像 —— archlinux/archlinux 的 base-devel 只有 amd64。
+          # menci/archlinuxarm 是按 ALARM 包每天重建的多架构镜像，是现有唯一
+          # 还在跟进上游的选择；agners/archlinuxarm 停更在 2021-05。
+          # upstream: 让预检知道这一行的包源在 GitHub 故障域之外。
+          - { distro: arch,    image: "menci/archlinuxarm:base-devel", arch: aarch64, libc: glibc, static: false, runner: ubuntu-24.04-arm, upstream: archlinuxarm }
           - { distro: alpine,  image: "alpine:edge",                arch: x86_64,  libc: musl,  static: true,  runner: ubuntu-24.04 }
           - { distro: alpine,  image: "alpine:edge",                arch: aarch64, libc: musl,  static: true,  runner: ubuntu-24.04-arm }
           - { distro: debian,  image: "debian:13",                  arch: x86_64,  libc: glibc, static: false, runner: ubuntu-24.04 }
@@ -103,6 +132,29 @@ jobs:
             echo "runner_arch=$(uname -m)"
             echo "target_libc=${{ matrix.libc }}"
           } | tee evidence/environment.txt
+
+      - name: Upstream package source
+        if: matrix.upstream == 'archlinuxarm'
+        run: |
+          # ALARM 的包源不在 GitHub 的故障域里。2026-12-20 从开发机探测时整站
+          # 503（"upstream connect error or disconnect/reset before headers"），
+          # 镜像拉得下来，但 pacman 一个包都装不上。这个探针把那种情形报成
+          # "上游不可达"而不是"编译失败" —— 两种红的含义完全不同，混在一起
+          # 会让人去翻代码找一个不在代码里的问题。
+          set -eu
+          for url in \
+            https://mirror.archlinuxarm.org/os/ \
+            https://eu.mirror.archlinuxarm.org/os/ \
+            https://us.mirror.archlinuxarm.org/os/ ; do
+            if curl -fsI --max-time 20 "$url" -o /dev/null; then
+              echo "reachable: $url"
+              exit 0
+            fi
+            echo "unreachable: $url"
+          done
+          echo "::error::Arch Linux ARM 包源全部不可达（上游故障），本 job 无法验证编译。"
+          echo "这不是 hinit 的失败：runner 和代码都没动，上游恢复后重跑即可。"
+          exit 1
 
       - name: Start target container
         run: |

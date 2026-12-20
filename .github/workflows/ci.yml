@@ -10,6 +10,16 @@ on:
 permissions:
   contents: read
 
+# GitHub 的默认 shell 是 `bash -e {0}`，不含 pipefail。所以
+#   meson test ... 2>&1 | tee evidence/test.log
+# 这个 step 的退出码取的是 tee 的 —— 测试挂了、job 还是绿的。
+# 之前所有 evidence 日志都走这条路，等于把判据输出成了摆设。
+# 这跟"集成测试用 except OSError 吞掉 socket.timeout"是同一类假绿，
+# 只是埋在 actions 的默认 shell 里，看 diff 看不出来。
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -351,4 +361,37 @@ jobs:
         with:
           name: qemu-boot-log
           path: boot.log
+          if-no-files-found: ignore
+
+
+  integration:
+    name: control plane / real svcmgr_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build python3
+
+      - name: Build
+        run: |
+          meson setup build --buildtype=debug -Dwerror=true
+          meson compile -C build -j"$(nproc)"
+
+      # 单测 control.c 的 parse/render 是纯函数，抓不到全局状态。g_conns 那次
+      # BSS 清零把 fd 0 当空槽 close 掉，只有真跑 svcmgr_run() 才看得见。
+      # 这条以前手工跑，等于没有 —— 现在进 CI。
+      - name: Control plane integration
+        run: python3 tests/integration/control.py build/hinit build/hinitctl 2>&1 | tee integration.log
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-log
+          path: integration.log
           if-no-files-found: ignore
