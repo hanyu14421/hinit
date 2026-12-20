@@ -642,3 +642,109 @@ jobs:
           test "$code" != 137
           # 收孤儿这一步是 PID 1 的核心职责，必须在日志里留下痕迹
           docker logs hinit-pid1 2>&1 | grep -q "shutting down"
+
+  # Droidspaces 的 reboot 是容器重启（文档原话："Running reboot inside the
+  # container boots it again with the config it started with, as LXC does"），
+  # 而 docker 的 reboot 是 -EPERM，什么都不会发生。所以这是唯一一个能验
+  # "PID 1 被要求重启、容器真的重新走一遍 init"的容器环境 —— qemu 验的是
+  # 内核重启，这一条验的是 init 被重新拉起。
+  #
+  # 它同时是一台 Linux 主机上的普通程序：一个静态二进制加 .deb，只有 root
+  # 是硬要求（sudo droidspaces check 会逐项列出内核缺什么）。
+  droidspaces:
+    name: PID 1 under Droidspaces (reboot really reboots)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build curl xz-utils
+
+      - name: Build static
+        run: |
+          meson setup build --buildtype=debug -Dstatic_binary=true
+          meson compile -C build hinit-static hinitctl-static hinitctl
+
+      - name: Install Droidspaces
+        run: |
+          set -eu
+          url="https://github.com/ravindu644/Droidspaces-OSS/releases/download/v7.6.0/droidspaces-v7.6.0-863eed3c.tar.gz"
+          curl -fsSL -o ds.tar.gz "$url"
+          tar -xzf ds.tar.gz
+          bin="$(find . -maxdepth 2 -path '*x86_64/droidspaces' -type f | head -1)"
+          test -n "$bin"
+          sudo install -m 755 "$bin" /usr/local/bin/droidspaces
+          droidspaces version || true
+
+          # check 只打印不判定：它 probe 的是内核能力，缺哪一项要原样看见。
+          # 真正的判据是下面容器起不起得来 —— 那才是"能不能用"。
+          sudo droidspaces check 2>&1 | tee check.log || true
+
+      - name: Rootfs
+        run: |
+          set -eu
+          # 和 arch-arm64 同一个坑：index-system 的路径里带裸冒号，直接拼 URL 会 414。
+          line=$(curl -fsS https://images.linuxcontainers.org/meta/1.0/index-system \
+            | grep '^alpine;' | grep ';amd64;default;' | sort -t';' -k5 -r | head -1)
+          test -n "$line" || { echo "::error::index-system 里没有 alpine/amd64"; exit 1; }
+          echo "$line"
+          path=$(echo "$line" | cut -d';' -f6)
+          url="https://images.linuxcontainers.org${path}rootfs.tar.xz"
+          echo "rootfs: $url"
+          curl -fsSL "$url" -o rootfs.tar.xz
+          xz -t rootfs.tar.xz
+
+          sudo mkdir -p rootfs
+          sudo tar -xpf rootfs.tar.xz -C rootfs
+          sudo cp build/hinit-static rootfs/hinit
+          sudo cp build/hinitctl-static rootfs/hinitctl
+          sudo chmod 755 rootfs/hinit rootfs/hinitctl
+
+          # /booted 落在 rootfs 里而不是 /run：容器重启会把 tmpfs 清掉，
+          # 而这一条要数的正是"重启过几次"。
+          sudo mkdir -p rootfs/etc/hinit.d
+          # 不用 heredoc：它的内容必须顶格，而顶格会把 run: | 这个块提前结束。
+          printf 'type = oneshot\ncommand = /bin/sh -c "echo boot >> /booted"\n' \
+            | sudo tee rootfs/etc/hinit.d/count.conf > /dev/null
+          printf 'type = process\ncommand = /bin/sleep 600\n' \
+            | sudo tee rootfs/etc/hinit.d/keep.conf > /dev/null
+
+      - name: Boot hinit as the container's PID 1
+        run: |
+          set -eu
+          sudo droidspaces --name=hinit-t --rootfs="$PWD/rootfs" --init=/hinit start
+          sleep 6
+
+          echo "--- 容器状态 ---"
+          sudo droidspaces --name=hinit-t info || true
+          echo "--- 第一次启动 ---"
+          sudo cat rootfs/booted 2>/dev/null || true
+          first=$(sudo wc -l < rootfs/booted 2>/dev/null || echo 0)
+          test "$first" -ge 1 \
+            || { echo "::error::hinit 作为容器 PID 1 没跑起来（/booted 是空的）"; sudo droidspaces --name=hinit-t info || true; exit 1; }
+
+      - name: reboot inside the container really reboots
+        run: |
+          set -eu
+          # 这一句在 docker 里会返回 -EPERM 且什么都不发生，在这里它会
+          # 触发容器重启 —— Droidspaces 的 monitor 会重新拉起 init。
+          sudo droidspaces --name=hinit-t run /hinitctl reboot || true
+          sleep 10
+
+          echo "--- 重启后 ---"
+          sudo cat rootfs/booted 2>/dev/null || true
+          boots=$(sudo wc -l < rootfs/booted 2>/dev/null || echo 0)
+          echo "启动次数: $boots"
+          test "$boots" -ge 2 \
+            || { echo "::error::容器里的 reboot 没有让 init 重新跑（/booted 只有 $boots 行）"; \
+                 sudo droidspaces --name=hinit-t info || true; exit 1; }
+
+      - name: Cleanup
+        if: always()
+        run: |
+          sudo droidspaces --name=hinit-t stop || true
+          sudo droidspaces --name=hinit-t destroy || true
