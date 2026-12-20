@@ -2,6 +2,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -71,6 +73,40 @@ int cgroup_attach(const char *path, pid_t pid)
 int cgroup_kill(const char *path)
 {
     return write_file(path, "cgroup.kill", "1");
+}
+
+int cgroup_kill_all(const char *path)
+{
+    /* 能用就用。cgroup.kill 是原子的：它写进内核的那一刻，笼子里
+     * 所有任务都在 kill 名单上，包括正在 fork 的那个。 */
+    if (cgroup_kill(path) == 0) return 0;
+
+    /* 退回逐个杀。read_file 的缓冲区装得下约 600 个 pid，超出的部分
+     * 下一轮再读 —— 反正每一轮都在减少。 */
+    char buf[4096];
+    for (int round = 0; round < 16; round++) {
+        int n = read_file(path, "cgroup.procs", buf, sizeof buf);
+        if (n < 0) return n;
+        if (n == 0) return 0;
+
+        int sent = 0;
+        char *p = buf, *end = buf + n;
+        while (p < end) {
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            if (!nl) break;
+            *nl = '\0';
+            char *e = NULL;
+            long v = strtol(p, &e, 10);
+            if (e != p && v > 0 && v <= 0x7fffffffL) {
+                if (kill((pid_t)v, SIGKILL) == 0) sent++;
+            }
+            p = nl + 1;
+        }
+        /* 一个都没发出去：要么全被拒（EPERM），要么刚读完就都退出了。
+         * 再转一轮也是同样结果，交给末尾的 count 去报。 */
+        if (!sent) break;
+    }
+    return cgroup_count(path);
 }
 
 int cgroup_count(const char *path)

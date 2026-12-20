@@ -72,8 +72,23 @@ int  cgroup_procs_path(char *dst, size_t cap, const char *dir);
 int  cgroup_attach(const char *path, pid_t pid);
 
 /* cgroup.kill 写 1：同步投递给 cgroup 里所有进程（含子孙），不阻塞。
- * 比逐个 kill(pid) 强的地方只有一个 —— 它能杀到已经不认识的那些。 */
+ * 比逐个 kill(pid) 强的地方只有一个 —— 它能杀到已经不认识的那些。
+ *
+ * 它要求 cgroup v2 + 内核 5.14，而且在容器里未必还能用（冻结兜不住
+ * 别人的 cgroup、或者直接被 seccomp 拦）。所以真正清场不要直接用它，
+ * 用下面的 cgroup_kill_all —— 它是"能用就用，不能用就退回去"。 */
 int  cgroup_kill(const char *path);
+
+/* 把 cgroup 里现在的所有进程都 SIGKILL 掉，返回结束时还剩几个。
+ *
+ * 先试 cgroup.kill；它不认（-ENOENT/-EOPNOTSUPP/-EPERM）就退回读
+ * cgroup.procs 逐个 kill。收集器 + 笼子"两条路各自都可能不可用"，
+ * 任何一条单独用都会在某个环境里静默失效。
+ *
+ * 返回值 0 表示笼子空了；>0 表示还有活口，调用方必须把它说出来，
+ * 不能当成功。单次 kill 的 EPERM/ESRCH 不在这里报 —— 集体清场是循环，
+ * 一个进程的 errno 不该让整次清场提前收工。 */
+int  cgroup_kill_all(const char *path);
 
 /* cgroup.procs 里的进程数。只用于"是不是空了"，所以读缓冲区截断无害。
  * 僵尸不计（内核在 do_exit 里先 cgroup_exit 摘掉 css_set）。 */

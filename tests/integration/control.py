@@ -181,7 +181,14 @@ ok(b'"ok":true' in ask(b'{"cmd":"status"}\n'), "槽过期后控制面恢复正�
 # 修复是 init 忽略 SIGPIPE + 子进程 exec 前复位；这条测试盯的是前者。
 for i in range(10):
     s = conn()
-    s.sendall(b'{"cmd":"status"}\n')
+    try:
+        s.sendall(b'{"cmd":"status"}\n')
+    except (BrokenPipeError, ConnectionResetError):
+        # 连接表满时，服务端 accept 之后立刻 drop —— 上面第 8、9 条就是验这个的。
+        # 所以"连接建立成功"不等于"能写进去"，连续 10 次不间隔地建连，
+        # 前面几条的 EOF 可能还没被处理、槽还没释放。这在这条测试里是预期，
+        # 不是失败：这条只关心 init 有没有被 SIGPIPE 打死。
+        pass
     s.close()                       # 不读应答就走人
     if p.poll() is not None:
         break

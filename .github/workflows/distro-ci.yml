@@ -85,22 +85,34 @@ jobs:
 
             echo "::group::static link on musl"
             CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true
-            # meson 用 cc.links('-static') 决定这个 target 存不存在。先问一句，
-            # 让"没有静态 libc"和"target 名写错"能分开报 —— 否则两者都是同一句
-            # 那句 "target not found" 就是从这里来的。
-            if ! meson introspect bdir/static --targets 2>/dev/null | grep -q hinit-static; then
-              echo "::error::meson 没生成 hinit-static：这个环境缺静态 libc（cc.links -static 失败）"
-              echo "chimera 要 musl-devel-static；alpine 合在 musl-devel 里"
-              exit 1
+            # meson 用 cc.links('-static') 决定 hinit-static 这个 target 存不存在。
+            # 它不存在的时候，直接 compile 只会得到一句 "target not found"，
+            # 看不出是"目标名写错"还是"这个发行版没有静态 libc"。
+            #
+            # 分法：target 不在，就自己编一次 `clang -static`。
+            #   clang 也编不出来  -> 环境不支持静态链接，跳过（能力不是义务）
+            #   clang 编得出来    -> meson.build 的探测有问题，那是真 bug
+            if meson introspect bdir/static --targets 2>/dev/null | grep -q hinit-static; then
+              CC=clang meson compile -C bdir/static hinit-static
+              test -x bdir/static/hinit-static \
+                || { echo "::error::hinit-static 没编出来"; ls -l bdir/static/ || true; exit 1; }
+              if readelf -l bdir/static/hinit-static | grep -q INTERP; then
+                echo "::error::期望静态二进制，却有解释器"
+                exit 1
+              fi
+              echo "static: no PT_INTERP"
+            else
+              printf "int main(void){return 0;}\n" > /tmp/probe.c
+              if clang -static -o /tmp/probe /tmp/probe.c 2>/tmp/probe.err; then
+                echo "::error::clang 自己编得出静态程序，meson 却没生成 hinit-static —— meson.build 的探测有问题"
+                exit 1
+              fi
+              echo "::warning::这个环境的 clang 编不出静态程序，hinit-static 不生成是正常的。clang 的原话："
+              tail -8 /tmp/probe.err || true
+              echo "--- 有没有静态库 ---"
+              find /usr/lib /lib -name libc.a -o -name crt1.o 2>/dev/null | head -5 || true
+              echo "::notice::静态二进制是能力探测的结果，不是每个发行版都有。动态那两轮已经全过，这一项跳过。"
             fi
-            CC=clang meson compile -C bdir/static hinit-static
-            test -x bdir/static/hinit-static \
-              || { echo "::error::hinit-static 没编出来"; ls -l bdir/static/ || true; exit 1; }
-            if readelf -l bdir/static/hinit-static | grep -q INTERP; then
-              echo "::error::期望静态二进制，却有解释器"
-              exit 1
-            fi
-            echo "static: no PT_INTERP"
             echo "::endgroup::"
 
             # musl 没有 NSS 动态模块，run-as 必须走本地文件解析
@@ -353,35 +365,31 @@ jobs:
       # meson 1.12.1 / clang 23 / gcc 16 都能装）。
       # 这里不换成它自己的站点，是因为"能装包"和"能下 rootfs"是两件独立的事，
       # 只有分开取才能各自有兜底。
-      - name: Point pacman at a mirror that answers
-        run: |
-          set -eu
-          docker run --rm --platform linux/arm64 archarm-ci:latest sh -euc '
-            sed -i "s|^Server = .*|Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/\$arch/\$repo|" \
-              /etc/pacman.d/mirrorlist
-            cat /etc/pacman.d/mirrorlist
-            pacman-key --init >/dev/null 2>&1 || true
-            pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
-            # pacman 7 的下载沙箱靠 Landlock LSM + 切到 DownloadUser，容器里两样都没有：
-            #   error: restricting filesystem access failed because the Landlock
-            #          ruleset could not be applied: Operation not permitted
-            #   error: switching to sandbox user 'alpm' failed!
-            #   error: failed to synchronize all databases
-            # 关掉它。这不是放宽安全边界 —— 容器本身已经不在信任边界的这一侧。
-            sed -i "s/^DownloadUser/#DownloadUser/" /etc/pacman.conf || true
-            pacman -Syu --noconfirm --disable-sandbox
-            pacman -S --noconfirm --needed --disable-sandbox \
-              meson ninja clang pkgconf python gcc
-            meson --version; ninja --version
-            gcc --version | head -1; clang --version | head -1
-          '
-
+      # 装包和构建必须在同一个容器里。这之前它们是两个 docker run --rm：
+      # 第一个把 meson 装进去了，容器一退就没了，第二个是全新的 rootfs，
+      # 于是报 "meson: command not found"（127），而那一步自己明明是绿的。
+      # --rm 是好东西，但它把"装"和"用"隔成了两个世界。
       - name: Build and test
         run: |
           set -eu
           mkdir -p evidence
           docker run --rm --platform linux/arm64 -v "$PWD:/src" -w /src archarm-ci:latest sh -euc '
             test "$(uname -m)" = aarch64
+
+            # 包源换成清华 TUNA（ALARM 官方站整站 503）。
+            sed -i "s|^Server = .*|Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/\$arch/\$repo|" \
+              /etc/pacman.d/mirrorlist
+            cat /etc/pacman.d/mirrorlist
+            pacman-key --init >/dev/null 2>&1 || true
+            pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
+            # pacman 7 的下载沙箱要 Landlock LSM + 切 DownloadUser，
+            # 容器里两样都没有：ruleset 应用失败、切 alpm 失败、同步失败。
+            sed -i "s/^DownloadUser/#DownloadUser/" /etc/pacman.conf || true
+            pacman -Syu --noconfirm --disable-sandbox
+            pacman -S --noconfirm --needed --disable-sandbox \
+              meson ninja clang pkgconf python gcc
+            meson --version || { echo "::error::meson 还是没装上"; exit 1; }
+
             run_one() {
               cc="$1"; bt="$2"
               dir="bdir/$cc-$bt"

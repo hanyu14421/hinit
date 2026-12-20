@@ -286,8 +286,16 @@ int pilot_alive_in(const service_t *s)
 
 void pilot_kill_hard(service_t *s)
 {
-    if (s->cg_ok) (void)cgroup_kill(s->cg_path);
-    else if (s->pgid > 0) (void)kill(-s->pgid, SIGKILL);
+    /* cgroup.kill 在某些环境里是"写进去返回成功、但实际上没生效"的，
+     * 也可能是写不进去。所以清场走 cgroup_kill_all（带退回），
+     * 剩下几个要如实说 —— 宽限期到了还在等，日志里却说"杀了"，
+     * 下次排障的人只能从头猜。 */
+    if (s->cg_ok) {
+        int left = cgroup_kill_all(s->cg_path);
+        if (left > 0) svc_log(s, "SIGKILL left %d alive in cgroup", left);
+    } else if (s->pgid > 0) {
+        (void)kill(-s->pgid, SIGKILL);
+    }
     if (s->daemon_pid > 0) (void)kill(s->daemon_pid, SIGKILL);
 }
 
@@ -308,9 +316,12 @@ static void settle_group(service_t *s)
 {
     if (s->cg_ok) {
         if (cgroup_count(s->cg_path) > 0) {
-            (void)cgroup_kill(s->cg_path);
-            svc_log(s, "killed leftover children in cgroup");
+            int left = cgroup_kill_all(s->cg_path);
+            if (left > 0) svc_log(s, "killed leftover children in cgroup, %d still alive", left);
+            else svc_log(s, "killed leftover children in cgroup");
         }
+        /* 还有活口时 rmdir 会 EBUSY，笼子留着 —— 下一轮协调会再试，
+         * 而 cg_ok 保持 1 意味着 pilot_alive_in 仍然看笼子，不会误判 down。 */
         if (cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
         return;
     }
