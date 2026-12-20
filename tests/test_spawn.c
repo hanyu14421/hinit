@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails, checks;
@@ -83,6 +84,50 @@ int main(void)
     z.rl_soft[0] = 0;
     z.rl_hard[0] = 0;
     want("ulimit -c", &z, "0");
+
+    /* 僵尸不算活着。kill(pid,0) 对僵尸照样成功，而僵尸已经跑完了 ——
+     * 不排掉它，pid-file 里那个 pid 死了但没人收尸时，服务会永远停在 UP。
+     * 反过来也要钉住：真活着的必须判成活着，否则一个"永远返回 0"的实现
+     * 也能让上面那条过。 */
+    checks++;
+    if (prim_pid_alive(getpid()) != 1) {
+        printf("FAIL  自己这个活进程被判成了死的\n");
+        fails++;
+    }
+
+    const pid_t zv = fork();
+    if (zv == 0) _exit(0);
+    if (zv < 0) {
+        printf("FAIL  fork 失败，僵尸判据没测到\n");
+        fails++;
+    } else {
+        /* 等它真的进 Z 状态再判。直接判测的是"刚 fork 的进程"，
+         * 而且收尸之后 pid 就消失了，测不出僵尸这一档。 */
+        int is_z = 0;
+        for (int i = 0; i < 200 && !is_z; i++) {
+            char path[32];
+            char b[256];
+            const int m = snprintf(path, sizeof path, "/proc/%d/stat", (int)zv);
+            if (m > 0 && (size_t)m < sizeof path &&
+                prim_read_file(path, b, sizeof b) > 0) {
+                const char *rp = strrchr(b, ')');
+                if (rp && rp[1] == ' ') is_z = (rp[2] == 'Z');
+            }
+            if (!is_z) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000 };
+                (void)nanosleep(&ts, NULL);
+            }
+        }
+        checks++;
+        if (!is_z) {
+            printf("FAIL  子进程没在 1 秒内变成僵尸，这条判据没测到\n");
+            fails++;
+        } else if (prim_pid_alive(zv)) {
+            printf("FAIL  僵尸被判成了活着\n");
+            fails++;
+        }
+        (void)waitpid(zv, NULL, 0);
+    }
 
     printf("spawn: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
