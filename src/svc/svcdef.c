@@ -546,7 +546,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
          * 服务参数取名字里的 @ 之后部分（实例名 base@arg）。 */
         const char *sarg = strchr(name, '@');
         sarg = sarg ? sarg + 1 : NULL;
-        char vsub[512];       /* 单值键的值，不按单个参数（128）量它 */
+        char vsub[CFG_MAX_ARG_LEN * 2];   /* 单值键最长就是落到那些 256 字节槽里的东西 */
         /* command / stop-command 走后面那次"分词后逐项替换" —— dinit 就是
          * 这个顺序，含空格的变量值因此不会把参数撑成两个。 */
         const int is_cmd = !strcmp(k, "command") || !strcmp(k, "stop-command");
@@ -951,7 +951,12 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                      "run-in-cgroup 的名字只能用字母数字和 _.:-，得到 '%s'", v);
                 return -EINVAL;
             }
-            (void)snprintf(s->cg_name, sizeof s->cg_name, "%s", v);
+            if (strlen(v) >= sizeof s->cg_name) {
+                perr(err, errlen, fname, lineno, "run-in-cgroup 的名字超过 %zu 字节",
+                     sizeof s->cg_name - 1);
+                return -EINVAL;
+            }
+            memcpy(s->cg_name, v, strlen(v) + 1);
 
         } else if (!strcmp(k, "ready-notification")) {
             /* pipefd:N | pipevar:NAME。dinit 用管道，不是 sd_notify 的
