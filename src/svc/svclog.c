@@ -92,7 +92,7 @@ int log_pipe_read_end(const service_t *src)
 /* 每个服务的缓冲上限。4000 是 dinit 的默认值量级 —— 够装几十行，
  * 又不至于让 100 个服务各占 1 MiB。 */
 #define LOG_BUF_DEFAULT 4000u
-#define LOG_BUF_MAX     (1024u * 1024u)
+#define LOG_BUF_MAX     (1024ul * 1024ul)
 
 int log_buffer_size_set(service_t *s, const char *v, const char *fname, int lineno,
                         char *err, size_t errlen)
@@ -105,7 +105,7 @@ int log_buffer_size_set(service_t *s, const char *v, const char *fname, int line
      * 那种写法已经有了（log-type = none）。 */
     if (errno || !end || *end || n == 0 || n > LOG_BUF_MAX) {
         perr(err, errlen, fname, lineno,
-             "log-buffer-size 要 1..%u 字节，得到 '%s'", LOG_BUF_MAX, v);
+             "log-buffer-size 要 1..%lu 字节，得到 '%s'", LOG_BUF_MAX, v);
         return -EINVAL;
     }
     s->log_bsize_cfg = (unsigned)n;

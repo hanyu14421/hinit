@@ -258,7 +258,7 @@ static void reap_until_quiet(int max_ms)
          * 这里可以直接返回，是因为关机路径上已经没有谁再 fork —— ECHILD
          * 本身只说明"现在没有"，不等于"以后不会再有"。 */
         if (r == 2) return;
-        struct timespec ts = { 0, 10 * 1000000 };
+        struct timespec ts = { 0, 10 * 1000000L };
         nanosleep(&ts, NULL);   /* waive:C4 等已 SIGKILL 的子进程死透，有 500ms 上限，不进主循环 */
     }
 }

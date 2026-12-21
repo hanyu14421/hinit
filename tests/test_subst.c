@@ -11,7 +11,7 @@ static int ncheck, nfail;
 static void chk(const char *what, const char *got, const char *want)
 {
     ncheck++;
-    if (strcmp(got, want)) {
+    if (strcmp(got, want) != 0) {
         nfail++;
         printf("FAIL %s\n  got  [%s]\n  want [%s]\n", what, got, want);
     }

@@ -59,7 +59,7 @@ static void want(const char *cmd, const spawn_opts_t *o, const char *want_str)
         return;
     }
     buf[strcspn(buf, "\n")] = '\0';      /* 省得每个期望值都得带换行 */
-    if (strcmp(buf, want_str)) {
+    if (strcmp(buf, want_str) != 0) {
         printf("FAIL  %s 期望 '%s'，得到 '%s'\n", cmd, want_str, buf);
         fails++;
     }

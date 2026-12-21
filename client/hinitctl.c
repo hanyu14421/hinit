@@ -141,7 +141,7 @@ int main(int argc, char **argv)
              * 所以跟读只能轮询。200ms 是"看着像实时"和"不烧 CPU"之间的取值 ——
              * 这是客户端，不是 PID 1，轮询在这里不是罪。 */
             clearerr(f);
-            struct timespec ts = { 0, 200 * 1000 * 1000 };
+            struct timespec ts = { 0, 200 * 1000L * 1000L };
             nanosleep(&ts, NULL);   /* waive:C4 客户端跟读：普通文件没有可 poll 的"有新行"事件 */
         }
         fclose(f);

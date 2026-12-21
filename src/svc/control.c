@@ -349,8 +349,8 @@ static size_t b64_enc(char *dst, size_t cap, const char *src, size_t n)
         const unsigned v = ((unsigned char)src[i] << 16)
                          | ((unsigned char)src[i + 1] << 8)
                          | (unsigned char)src[i + 2];
-        dst[o++] = T[(v >> 18) & 63];
-        dst[o++] = T[(v >> 12) & 63];
+        dst[o++] = (char)T[(v >> 18) & 63];
+        dst[o++] = (char)T[(v >> 12) & 63];
         dst[o++] = T[(v >> 6) & 63];
         dst[o++] = T[v & 63];
     }
@@ -359,7 +359,7 @@ static size_t b64_enc(char *dst, size_t cap, const char *src, size_t n)
                          | ((i + 1 < n ? (unsigned char)src[i + 1] : 0u) << 8);
         dst[o++] = T[(v >> 18) & 63];
         dst[o++] = T[(v >> 12) & 63];
-        dst[o++] = (i + 1 < n) ? T[(v >> 6) & 63] : '=';
+        dst[o++] = (char)((i + 1 < n) ? T[(v >> 6) & 63] : '=');
         dst[o++] = '=';
     }
     return o;

@@ -292,7 +292,7 @@ int cgroup_open(char *path, size_t cap, const char *name)
         int c = cgroup_count(path);
         if (c == 0) break;
         if (c < 0) return c;
-        struct timespec ts = { 0, 10 * 1000000 };
+        struct timespec ts = { 0, 10 * 1000000L };
         nanosleep(&ts, NULL);   /* waive:C4 启动清理：有 1s 上限，不在事件循环内 */
     }
 

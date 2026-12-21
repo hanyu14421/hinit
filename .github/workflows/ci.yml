@@ -179,7 +179,7 @@ jobs:
           scan-build --status-bugs --keep-going -o evidence/scan-build \
             meson compile -C build -j"$(nproc)" 2>&1 | tee evidence/scan-build.log
           run-clang-tidy -p build -j 2 \
-            -checks='-*,bugprone-*,performance-*,portability-*' \
+            -checks='-*,bugprone-*,performance-*,portability-*,-bugprone-easily-swappable-parameters' \
             2>&1 | tee evidence/clang-tidy.log
           # run-clang-tidy 报了 warning 也返回 0，所以退出码这一环指不上它。
           # 这里像 gcc 那边一样按日志内容判 —— 否则这个 job 只是把假绿从

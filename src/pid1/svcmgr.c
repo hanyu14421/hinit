@@ -76,7 +76,7 @@ static void stop_all(service_t *svcs, int n)
             }
             kill_at = ms_now() + 1000;
         }
-        struct timespec ts = { 0, 20 * 1000000 };
+        struct timespec ts = { 0, 20 * 1000000L };
         nanosleep(&ts, NULL);   /* waive:C4 同上：开机清理阶段，非事件循环内 */
     }
 }
@@ -114,7 +114,7 @@ static int logfd = -1;
  * 所以这里存一份 —— 它只被 svcmgr_run 写一次，之后只读。 */
 static char   log_path[160];
 static size_t log_bytes;
-static size_t log_max = 8u * 1024u * 1024u;   /* 默认 8 MiB，HINIT_LOG_MAX 覆盖 */
+static size_t log_max = 8ul * 1024ul * 1024ul;   /* 默认 8 MiB，HINIT_LOG_MAX 覆盖 */
 
 /* 轮转：log → log.1（覆盖上一个 .1）。
  *
@@ -190,7 +190,7 @@ static void emit_line(service_t *s, const char *line, size_t n)
 
     struct iovec iov[3] = {
         { head,                    (size_t)hl },
-        { (void *)(uintptr_t)line, n          },
+        { (void *)(const void *)line, n       },
         { "\n",                     1          },
     };
     /* 写之前判：写完再判会让单条超大行把文件顶穿上限。 */

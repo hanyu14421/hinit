@@ -291,7 +291,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         int e = errno;
         close(pfd[0]); close(pfd[1]);
         if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        free(ep == (char **)envp ? NULL : ep);
+        free(ep == (char **)(void *)envp ? NULL : ep);
         return -e;
     }
 

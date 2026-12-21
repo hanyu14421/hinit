@@ -44,9 +44,10 @@ int lex_duration(const char *s, unsigned long long *out)
     if (errno || end == s) return -1;
 
     double mul;
-    if (*end == '\0')              mul = 1000.0;      /* 秒，dinit 默认 */
-    else if (!strcmp(end, "ms"))    mul = 1.0;
-    else if (!strcmp(end, "s"))     mul = 1000.0;
+    /* 没后缀和 "s" 是同一件事（秒，dinit 默认），写成一个分支而不是两个
+     * 一模一样的 —— 两个一样的分支迟早会被谁改掉一个。 */
+    if (*end == '\0' || !strcmp(end, "s"))  mul = 1000.0;
+    else if (!strcmp(end, "ms"))             mul = 1.0;
     else if (!strcmp(end, "m"))     mul = 60000.0;
     else return -1;
 

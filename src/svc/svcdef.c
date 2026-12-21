@@ -1223,7 +1223,7 @@ int cfg_load_dir(config_t *cfg, const char *dir, char *err, size_t errlen)
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
-        if (l <= 5 || strcmp(de->d_name + l - 5, ".conf"))
+        if (l <= 5 || strcmp(de->d_name + l - 5, ".conf") != 0)
             continue;
 
         if (cfg->n >= CFG_MAX_SERVICES) {
