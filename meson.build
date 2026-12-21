@@ -47,7 +47,21 @@ message('C 标准: ' + _c_std_arg)
 # 所以定义只挂在动态 target 上，不进 add_project_arguments。
 have_glibc = cc.has_header_symbol('features.h', '__GLIBC__')
 message('libc: ' + (have_glibc ? 'glibc' : '非 glibc（musl 等）'))
-nss_args = have_glibc ? ['-DHINIT_USE_NSS=1'] : []
+# 身份解析与附加组初始化走 libc（而不是只读文件）。规则只有一条：
+# 「静态 glibc 用不了，其余都能用」。
+#   glibc 动态 —— NSS，LDAP / sssd / winbind 的 libnss_*.so.2
+#   musl       —— 内建的 nscd 协议客户端（/var/run/nscd/socket）+ 文件读取。
+#                 它是普通代码不是 dlopen，静态链接也带；socket 不存在时 musl
+#                 自己模拟"未找到"并保持 errno，不挂死。实测见 docs/identity.md。
+#   静态 glibc —— 它的 NSS 要运行时 dlopen libnss_files.so，链接期就被
+#                 -Wl,--fatal-warnings 挡下来，所以只有文件一条路。
+#
+# 附加组为什么也跟着走 libc：dinit 的 run-as 写名字时要"按系统组数据库初始化
+# 附加组"（dinit-service.5），在 musl 上那份 dinit 用的就是 musl 的 initgroups
+# —— 和配置语义对齐比省一次 socket 更重要。代价是：run-as 写名字时，一个卡住
+# 的 nscd / LDAP 服务端能阻塞 spawn。这是 dinit 也有的性质，写在 docs 里。
+nss_args = ['-DHINIT_USE_NSS=1', '-DHINIT_USE_NSS_GROUPS=1'] + \
+           (have_glibc ? ['-DHINIT_LIBC_GLIBC=1'] : [])
 
 add_project_arguments('-D_GNU_SOURCE', language: 'c')
 
@@ -102,6 +116,7 @@ if get_option('static_binary') and have_static
   executable('hinit-static',
     core_src, 'src/pid1/main.c',
     include_directories: inc,
+    c_args: have_glibc ? [] : nss_args,
     override_options: ['b_ndebug=false'],
     link_args: ['-static'],
     build_by_default: true)
@@ -129,7 +144,7 @@ test_assert = executable('test_assert',
   include_directories: inc,
   override_options: ['b_ndebug=false'])      # 强制 assert：验证非法转移会 abort
 
-# 测试也挂 nss_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
+# 测试也挂 nss_args + groups_args：让 glibc 动态构建的 CI 真的走 NSS 那条分支，
 # 而不是只测了回落路径。两者行为必须一致，测试要在两条路上都成立。
 test_config = executable('test_config',
   'tests/test_config.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/subst.c', 'src/core/capiab.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
@@ -210,6 +225,14 @@ test_consume = executable('test_consume',
   c_args: nss_args,
   override_options: ['b_ndebug=true'])
 test('consume', test_consume, suite: 'unit')
+
+test_svcid = executable('test_svcid',
+  'tests/test_svcid.c', 'src/svc/svcid.c', 'src/core/prim.c',
+  'src/core/parse.c', 'src/core/capiab.c',
+  include_directories: inc,
+  c_args: nss_args,
+  override_options: ['b_ndebug=true'])
+test('svcid', test_svcid, suite: 'unit')
 
 test_control = executable('test_control',
   'tests/test_control.c', 'src/svc/control.c', 'src/svc/sock.c',

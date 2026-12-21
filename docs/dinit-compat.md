@@ -169,10 +169,16 @@ hinit 原来的做法"安全优先"（避免留在 root 的附加组里）没错
 里多存一份 `run_user`（用户名），空串 = 写的是数字或不写 —— 没有名字可查时
 不该去猜附加组。
 
-静态构建不能调 `initgroups`（静态 glibc 要运行时 dlopen libnss_files.so，
-链接期 `-Wl,--fatal-warnings` 直接挡下来），所以 `#ifdef HINIT_USE_NSS` 分流：
-动态走 NSS，静态走 `fill_groups_local()` 自己读 `/etc/group`。两条路径对外
-行为必须一致，和 `lookup_user` 是同一个原则。
+分流规则只有一条：**静态 glibc 用不了 libc 的 `initgroups`**（要运行时
+dlopen libnss_files.so，链接期 `-Wl,--fatal-warnings` 挡下来），它走
+`fill_groups_local()` 自己读 `/etc/group`；其余构建（glibc 动态、musl 动态与
+静态）都走 `initgroups`（`HINIT_USE_NSS_GROUPS`）。
+
+musl 也走 libc 是为了和 dinit 语义对齐：dinit 的 `run-as` 写名字时要求"按
+系统组数据库初始化附加组"，musl 上编出来的 dinit 用的就是 musl 的
+`initgroups`（内部会问 nscd、再自己读 `/etc/group`）。代价是一个卡住的服务端
+能阻塞 spawn，和 dinit 相同。两条路径对外行为必须一致，和 `lookup_user` 是
+同一个原则，详见 [identity.md](identity.md)。
 
 NSS 路径下 `initgroups` 失败时退回"只有主组"（`setgroups(1, &gid)`），不报错：
 少给组服务会自己跑不起来，比 init 直接拒绝启动要好。

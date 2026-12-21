@@ -292,20 +292,23 @@ socket（日志里 `socket-listen ... (fd 4, 0666)` 只出现一次），重启�
 exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1，它再失败退出，
 内核直接 panic —— 这是 chain 的固有代价，不是 hinit 能兜的。
 
-身份解析按构建形态分流，启动时日志里有一行 `run-as 后端: nss|file`：
+身份解析：**先读本地文件，查不到才问 libc**。启动日志里那行
+`run-as 后端: ...` 说明实际用了哪条：
 
-| 构建 | 后端 | 原因 |
+| 构建 | 后端 | libc 回落 |
 |---|---|---|
-| glibc + 动态 | NSS（`getpwnam_r`），查不到回落本地文件 | 装机后 LDAP / sssd / winbind 的用户真可能要 `run-as`；动态构建的运行期环境完整 |
-| 静态 / musl | 只读 `/etc/passwd`、`/etc/group` | 静态 glibc 的 NSS 靠运行时 `dlopen` 模块，initramfs 里没有那些 `.so`；musl 没有 NSS 调度，唯一的外部钩子是 nscd 协议（`/var/run/nscd/socket`，只在文件未命中时用） |
+| glibc + 动态 | `file+nss` | NSS（`getpwnam_r` → `libnss_*.so.2`） |
+| musl（动态 / 静态） | `file+nscd` | musl 内建的 nscd 协议客户端（`/var/run/nscd/socket`） |
+| glibc + 静态 | `file` | 没有：它的 NSS 要运行时 `dlopen libnss_files.so` |
 
-两条路径的对外行为一致：数字 uid 直接接受、找不到就报错、只写用户时取主组。
+先文件的理由是 PID 1 —— 本地命中的名字（`root`、`nobody`）不该为解析去碰一个
+可能挂住的 socket。只有配置里写了本地没有的用户名才走外部后端。
 
-**为什么不给 musl 补一层 NSS**：静态构建一个 libc 身份接口都不引用
-（`nm build/hinit-static` 里 `getpwnam*` / `initgroups` / `dlopen` 全是零），
-它自己解析 `/etc/passwd`、`/etc/group`。而在 PID 1 位置上，"daemon + shim"
-那类方案（nsss / musl-nscd）是死结 —— hinit 是启动者，那个 daemon 还没起。
-理由与 `nm` 证据写在 [docs/identity.md](docs/identity.md)。
+**musl 不需要补 NSS 层**：它自带 nscd 协议客户端，静态链接也带，socket 不存在
+时模拟"未找到"而不挂死。要外部用户库只需要一个协议服务端（musl-nscd 那类），
+不用写 shim、不用 daemon 进 PID 1。实测（静态 musl 二进制 + 假服务端拿到虚构
+用户和附加组）、与 dinit `run-as` 的对齐点、以及"卡住的服务端会阻塞 spawn"
+这个代价，都写在 [docs/identity.md](docs/identity.md)。
 
 ```conf
 run-as = nobody

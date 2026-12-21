@@ -19,13 +19,15 @@
 /* 子进程里落地身份与限额。返回 0 或 errno（返回原值，不取负 ——
  * 调用方拿到的是"errno 语义"，不是本项目的 -errno 约定，因为它只在
  * 子进程内部用，跨过 fork 之后没人关心约定）。 */
-#ifndef HINIT_USE_NSS
-/* 静态 / musl：initgroups 的替代。读 /etc/group，把 user 出现在成员表里的
- * 那些组，连同主组 base，一起 setgroups。
+#ifndef HINIT_USE_NSS_GROUPS
+/* 静态 glibc 专用：initgroups 要在运行时 dlopen libnss_files.so，链接期就被
+ * 挡下来，initramfs 里也没有那个 .so。自己读 /etc/group 聚合附加组，
+ * 格式 name:passwd:gid:member1,member2。
  *
- * 为什么不用 initgroups：静态 glibc 的 initgroups 靠运行时 dlopen
- * libnss_files.so，链接期 -Wl,--fatal-warnings 会直接挡下来，initramfs 里也没有
- * 那个 .so。格式 name:passwd:gid:member1,member2，第 4 字段是逗号分隔。 */
+ * 其余构建（glibc 动态、musl 动态与静态）都走 libc 的 initgroups：
+ * dinit 的 run-as 写名字时要求"按系统组数据库初始化附加组"，在 musl 上那份
+ * dinit 用的正是 musl 的 initgroups（内部会问 nscd、再自己读 /etc/group），
+ * 和配置语义对齐优先。这条路径每次 spawn 都跑，代价写在 docs/identity.md。 */
 static int fill_groups_local(const char *user, gid_t base)
 {
     enum { MAXG = 64 };
@@ -185,7 +187,7 @@ static int child_limits(const spawn_opts_t *o)
          * 上看起来已经降了。 */
         if (o->user_name && o->user_name[0]) {
             const gid_t base = o->gid != (gid_t)-1 ? o->gid : 0;
-#ifdef HINIT_USE_NSS
+#ifdef HINIT_USE_NSS_GROUPS
             if (initgroups(o->user_name, base) < 0) {
                 /* 静态构建 / 缺 nsswitch.conf 时 initgroups 会失败。这时退回
                  * "只有主组"：少给组，但不至于让本来能跑的服务起不来。
@@ -194,9 +196,8 @@ static int child_limits(const spawn_opts_t *o)
                 if (setgroups(1, &base) < 0) return errno;
             }
 #else
-            /* 静态构建：initgroups 在静态 glibc 里要运行时 dlopen NSS 模块，
-             * 链接期就会警告，initramfs 里也加载不起来。自己读 /etc/group ——
-             * 和 lookup_group 同源，两条路径对外行为必须一致。 */
+            /* 自己读 /etc/group —— 和 lookup_group 的文件分支同源，
+             * 两条路径对外行为必须一致。 */
             if (fill_groups_local(o->user_name, base) < 0) return errno;
 #endif
         } else {

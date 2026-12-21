@@ -12,23 +12,60 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* run-as 的身份解析后端，按构建形态分流：
+/* run-as 的身份解析后端。顺序是「先本地文件，未命中再问 libc」：
  *
- *   glibc 动态（HINIT_USE_NSS）—— 先走 getpwnam_r，查不到再回落本地文件。
- *     发行版装机之后 LDAP / sssd / winbind 里的用户真有可能要 run-as，
- *     而且动态构建的运行期环境是完整的，NSS 模块加载得起来。
- *     回落是必要的：容器里常常没有 nsswitch.conf，但 /etc/passwd 就在那儿。
+ *   先读 /etc/passwd、/etc/group —— PID 1 启动路径上绝大多数名字（root、
+ *   nobody、各发行版的固定服务账号）都在这里。本地命中就不碰任何 socket，
+ *   也不进 NSS 调度。
  *
- *   静态 / musl —— 只读 /etc/passwd、/etc/group。
- *     静态 glibc 的 NSS 靠运行时 dlopen libnss_files.so，initramfs 里没有
- *     那个 .so，链接期也会警告；musl 本来就没有 NSS 动态模块这套东西。
- *     PID 1 早期启动不该依赖"运行期才加载的插件"。
+ *   本地没有才问 libc（HINIT_USE_NSS）：
+ *     glibc 动态 —— NSS，LDAP / sssd / winbind 的 libnss_*.so.2。
+ *     musl       —— 内建的 nscd 协议客户端（/var/run/nscd/socket）。这是普通
+ *                   代码不是 dlopen，静态链接也带；socket 不存在时 musl 自己
+ *                   模拟「未找到」并保持 errno，不挂死也不阻塞。实测见
+ *                   docs/identity.md。
+ *
+ *   静态 glibc 没有 libc 这条路：它的 NSS 要运行时 dlopen libnss_files.so，
+ *   链接期就被 -Wl,--fatal-warnings 挡下来，initramfs 里也没有那些 .so。
+ *   所以静态 glibc 只有文件一条路 —— 这不影响正确性，只影响「能不能看到
+ *   目录服务里的用户」。
+ *
+ * 把本地查询放在前面是为了 PID 1：一个坏掉的 nscd / LDAP 服务端能让阻塞在
+ * 查询上的进程停住，而 init 停住就是整机停住。这样只有配置里真写了本地没有
+ * 的用户名时才会碰到外部服务，而那种情况在改动前是直接报错。
  *
  * 两条路径的对外行为必须一致：数字 uid 直接接受、找不到就报错、
- * 只写用户时取主组（NSS 用 pw_gid，本地读第 4 个字段）。 */
+ * 只写用户时取主组（libc 用 pw_gid，本地读第 4 个字段）。 */
 int  lookup_user(const char *name, uid_t *uid, gid_t *gid)
 {
+    if (!name || !*name || !uid || !gid) return -EINVAL;
+    char buf[65536];
+    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
+    if (n > 0) {
+        for (char *p = buf; p && *p; ) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *next = nl ? nl + 1 : NULL;
+
+            char *f[7];
+            int nf = 0;
+            f[nf++] = p;
+            for (char *q = p; *q && nf < 7; q++)
+                if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+            if (nf >= 4 && !strcmp(f[0], name)) {
+                unsigned long u = 0, g = 0;   /* 失败即报错：裸 strtoul 读不出东西给 0，0 是 root */
+                if (parse_uint(f[2], 0xfffffffeUL, &u) < 0 ||
+                    parse_uint(f[3], 0xfffffffeUL, &g) < 0) return -EINVAL;
+                *uid = (uid_t)u; *gid = (gid_t)g;
+                return 0;
+            }
+            p = next;
+        }
+    }
 #ifdef HINIT_USE_NSS
+    /* 本地没有这个用户。文件读不到（容器里没挂 /etc/passwd）也走这条 ——
+     * 那时只有 NSS / nscd 能给出答案。 */
     struct passwd pw, *res = NULL;
     char pbuf[4096];
     if (getpwnam_r(name, &pw, pbuf, sizeof pbuf, &res) == 0 && res) {
@@ -36,36 +73,35 @@ int  lookup_user(const char *name, uid_t *uid, gid_t *gid)
         *gid = pw.pw_gid;
         return 0;
     }
-    /* 落到本地文件：NSS 没配或者模块不在，不代表本地没有这个用户 */
 #endif
-    char buf[65536];
-    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
-    if (n <= 0) return -ENOENT;
-
-    for (char *p = buf; p && *p; ) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *next = nl ? nl + 1 : NULL;
-
-        char *f[7];
-        int nf = 0;
-        f[nf++] = p;
-        for (char *q = p; *q && nf < 7; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-
-        if (nf >= 4 && !strcmp(f[0], name)) {
-            unsigned long u = 0, g = 0;   /* 失败即报错：裸 strtoul 读不出东西给 0，0 是 root */
-            if (parse_uint(f[2], 0xfffffffeUL, &u) < 0 ||
-                parse_uint(f[3], 0xfffffffeUL, &g) < 0) return -EINVAL;
-            *uid = (uid_t)u; *gid = (gid_t)g;
-            return 0;
-        }
-        p = next;
-    }
     return -ENOENT;
 }
 int  lookup_group(const char *name, gid_t *gid)
 {
+    if (!name || !*name || !gid) return -EINVAL;
+    char buf[65536];
+    const int n = prim_read_file("/etc/group", buf, sizeof buf);
+    if (n > 0) {
+        for (char *p = buf; p && *p; ) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *next = nl ? nl + 1 : NULL;
+
+            char *f[4];
+            int nf = 0;
+            f[nf++] = p;
+            for (char *q = p; *q && nf < 4; q++)
+                if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+            if (nf >= 3 && !strcmp(f[0], name)) {
+                unsigned long g = 0;   /* 解析失败必须报错，0 是 root 组 */
+                if (parse_uint(f[2], 0xfffffffeUL, &g) < 0) return -EINVAL;
+                *gid = (gid_t)g;
+                return 0;
+            }
+            p = next;
+        }
+    }
 #ifdef HINIT_USE_NSS
     struct group gr, *gres = NULL;
     char gbuf[4096];
@@ -74,29 +110,6 @@ int  lookup_group(const char *name, gid_t *gid)
         return 0;
     }
 #endif
-    char buf[65536];
-    const int n = prim_read_file("/etc/group", buf, sizeof buf);
-    if (n <= 0) return -ENOENT;
-
-    for (char *p = buf; p && *p; ) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *next = nl ? nl + 1 : NULL;
-
-        char *f[4];
-        int nf = 0;
-        f[nf++] = p;
-        for (char *q = p; *q && nf < 4; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-
-        if (nf >= 3 && !strcmp(f[0], name)) {
-            unsigned long g = 0;   /* 解析失败必须报错，0 是 root 组 */
-            if (parse_uint(f[2], 0xfffffffeUL, &g) < 0) return -EINVAL;
-            *gid = (gid_t)g;
-            return 0;
-        }
-        p = next;
-    }
     return -ENOENT;
 }
 /* socket-uid / socket-gid 的解析：数字直接用，名字查库。
@@ -127,9 +140,13 @@ int  svc_lookup_id(const char *v, int is_uid, uid_t *uid, gid_t *gid)
 const char *svc_id_backend(void)
 {
 #ifdef HINIT_USE_NSS
-    return "nss";
+#ifdef HINIT_LIBC_GLIBC
+    return "file+nss";    /* 先文件，未命中问 glibc NSS（libnss_*.so.2） */
 #else
-    return "file";
+    return "file+nscd";   /* 先文件，未命中问 musl 内建的 nscd 客户端 */
+#endif
+#else
+    return "file";        /* 静态 glibc：只有文件这一条 */
 #endif
 }
 
@@ -150,43 +167,41 @@ static void cp_trunc(char *dst, size_t cap, const char *src)
 int lookup_uid_info(uid_t uid, char *name, size_t nlen,
                     char *home, size_t hlen, char *shell, size_t slen)
 {
+    char buf[65536];
+    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
+    if (n > 0) {
+        for (char *p = buf; p && *p; ) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *next = nl ? nl + 1 : NULL;
+
+            char *f[7];
+            int nf = 0;
+            f[nf++] = p;
+            for (char *q = p; *q && nf < 7; q++)
+                if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+            unsigned long u = 0;
+            if (nf >= 7 && parse_uint(f[2], 0xfffffffeUL, &u) == 0 && (uid_t)u == uid) {
+                cp_trunc(name,  nlen,  f[0]);
+                cp_trunc(home,  hlen,  f[5]);
+                cp_trunc(shell, slen,  f[6]);
+                return 0;
+            }
+            p = next;
+        }
+    }
 #ifdef HINIT_USE_NSS
+    /* 本地没有这个 uid —— 目录服务里的账号。和 lookup_user 同一个原则：
+     * 本地优先，未命中才碰外部后端。 */
     struct passwd pw, *res = NULL;
     char nbuf[4096];
     if (getpwuid_r(uid, &pw, nbuf, sizeof nbuf, &res) == 0 && res) {
-        cp_trunc(name, nlen, pw.pw_name);
-        cp_trunc(home, hlen, pw.pw_dir ? pw.pw_dir : "/");
-        cp_trunc(shell, slen, pw.pw_shell ? pw.pw_shell : "/bin/sh");
+        cp_trunc(name,  nlen,  pw.pw_name);
+        cp_trunc(home,  hlen,  pw.pw_dir ? pw.pw_dir : "/");
+        cp_trunc(shell, slen,  pw.pw_shell ? pw.pw_shell : "/bin/sh");
         return 0;
     }
 #endif
-    char buf[65536];
-    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
-    if (n <= 0) return -ENOENT;
-
-    for (char *p = buf; p && *p; ) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *next = nl ? nl + 1 : NULL;
-
-        char *f[7];
-        int nf = 0;
-        f[nf++] = p;
-        for (char *q = p; *q && nf < 7; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-
-        /* 第 3 字段是 uid；家目录、shell 是第 6、7 字段 */
-        if (nf >= 7) {
-            unsigned long u = 0;
-            if (parse_uint(f[2], 0xfffffffeUL, &u) < 0) return -EINVAL;
-            if ((uid_t)u == uid) {
-                cp_trunc(name, nlen, f[0]);
-                cp_trunc(home, hlen, f[5]);
-                cp_trunc(shell, slen, f[6]);
-                return 0;
-            }
-        }
-        p = next;
-    }
     return -ENOENT;
 }
