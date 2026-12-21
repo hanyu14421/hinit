@@ -300,6 +300,31 @@ getgrouplist 3 字 + gids。**应答前面没有额外头**——musl 无条件�
 Alpine v3.23 的 musl 也是 **1.2.5**（仅打包修订号不同），所以上面这组结果
 对当前两个主流 musl 发行版同时成立。
 
+### hinit 自己的 lookup 也走通了
+
+上面验的是 libc 的 `getpwnam`。hinit 用的是自己的 `lookup_user` /
+`lookup_group`（`svcid.c`），中间还有一层「先读文件、未命中才问 libc」的
+顺序，所以要单独验一次。
+
+在同一个 Alpine 根的 musl 1.2.5 上补 `gcc` + `musl-dev`（13.2.1），用
+`-DHINIT_USE_NSS=1 -DHINIT_USE_NSS_GROUPS=1` 编
+`svcid.c` + `prim.c` + `parse.c` + `capiab.c` 加一个小驱动程序，chroot 内
+`/etc/passwd` 只有 `root`：
+
+```
+后端: file+nscd
+lookup_user("fakeuser")     rc=0 uid=7101 gid=7101
+lookup_user("root")         rc=0 uid=0 gid=0
+lookup_user("nosuch")       rc=-2
+lookup_group("fakegroup")   rc=0 gid=7101
+```
+
+不挂 socket 时 `fakeuser` 那条变成 `rc=-2`。也就是说：`fakeuser` 在本地
+文件里并不存在，hinit 是从 `sd-nssd` 拿到的 uid/gid，而后端名报出来的就是 `file+nscd`。
+
+这条不进 `tests/test_svcid.c` —— 它明确写着不搭外部后端。要复现得先有
+`sd-nssd` 和 musl 工具链，属一次性验证，步骤记在这里。
+
 ### 三条固有限制
 
 nscd 协议本身决定的，不是实现缺陷：
