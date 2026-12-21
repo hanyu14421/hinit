@@ -181,9 +181,9 @@ jobs:
           run-clang-tidy -p build -j 2 \
             -checks='-*,bugprone-*,performance-*,portability-*,-bugprone-easily-swappable-parameters' \
             2>&1 | tee evidence/clang-tidy.log
-          # run-clang-tidy 报了 warning 也返回 0，所以退出码这一环指不上它。
-          # 这里像 gcc 那边一样按日志内容判 —— 否则这个 job 只是把假绿从
-          # tee 挪到了 artifact。
+          # run-clang-tidy 报了 warning 也返回 0，所以退出码这一环指不上它
+          # （工具崩掉那一种由顶层 defaults 的 pipefail 兜住）。这里像 gcc
+          # 那边一样按日志内容判 —— 否则这个 job 只是把假绿从 tee 挪到了 artifact。
           if grep -qE '(warning|error): ' evidence/clang-tidy.log; then
             echo '::error::clang-tidy 报了问题（见 artifact 的 clang-tidy.log）'
             exit 1
@@ -217,7 +217,15 @@ jobs:
         run: |
           meson setup build-c17 --buildtype=debug -Dwerror=true -Dstd=c17
           meson compile -C build-c17 -j"$(nproc)"
-          grep -oE '\-std=[a-z0-9]+' build-c17/build.ninja | sort -u
+          stds="$(grep -oE '\-std=[a-z0-9]+' build-c17/build.ninja | sort -u)"
+          echo "$stds"
+          # 打印不算判据。meson 的 has_argument 探测失败是静默的，回退到默认
+          # 标准时这一行会老老实实打印 -std=c2x 然后 job 绿 —— 而"这份源码
+          # 在 C17 下编得出来"正好就没验。要断言。
+          if ! printf '%s\n' "$stds" | grep -qx '\-std=c17'; then
+            echo '::error::build-c17 没有真的用 -std=c17（构建脚本静默回退了？）'
+            exit 1
+          fi
 
   coverage:
     name: coverage
