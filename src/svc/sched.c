@@ -451,8 +451,13 @@ void reconcile(service_t *svcs, int n, uint64_t now)
                 }
                 break;
 
-            default:
-                UNREACHABLE();     /* state_go 只写 5 个值 */
+            /* 故意不写 default：-Wswitch（-Wall 里）只在没有 default 时才对
+             * 枚举漏 case 报警。原来的 default: UNREACHABLE() 等于把这道编译期
+             * 检查关掉 —— 将来 state.h 加第六个状态，编译器一声不响，跑到
+             * 这里还是 UB（-O2 下可能静默落进相邻 case）。
+             * 显式列出哨兵 S__COUNT，新增状态必然插在它前面 → 编译直接失败。 */
+            case S__COUNT:
+                __builtin_trap();  /* state_go 只写 S_DOWN..S_FAILED */
             }
         }
 

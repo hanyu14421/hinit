@@ -542,6 +542,37 @@ gcc 16.2.1 和 chimera 的 clang 23.1.7 都是这样。
    `printf "int main(void){return 0;}\n" > /tmp/p.c` 编一次，失败时打
    `::error::` 并附编译器原话（`head -3 /tmp/p.err`）。
 
+## 编译器扩展：只用能换到"更早发现"的那几条
+
+一份外部清单把 GNU 扩展排成三档建议采用。逐条对过代码之后的结论是：
+A 档的 `format` / `noreturn` / `unreachable`、B 档的 `__builtin_expect` /
+`typeof` 早就收在 `src/core/ext.h` 里了，而且不收 `[[nodiscard]]` 有自己的
+理由（它允许 `(void)` 显式忽略，`warn_unused_result` 不允许 —— 同一份源码
+只想要一种行为）。剩下真正还能换到东西的只有一条：
+
+**`-Wswitch` 才是那道检查，`default:` 不是。** `reconcile()` 里对当前状态
+分派的那段原来是 `default: UNREACHABLE();`。`-Wswitch`（属 `-Wall`）**只在
+没有 `default` 时**才报枚举漏 case —— 写了 `default` 就等于自己把编译期检查
+关掉，而跑进 `unreachable` 是 UB，`-O2` 下完全可能静默落进相邻 case。
+
+改成显式列出哨兵 `S__COUNT` 之后，`state.h` 里加第六个状态会直接编不过：
+`enumeration value 'S_TEST' not handled in switch [-Werror=switch]`
+（已注入验证；`state.c` 的 `STATIC_ASSERT(S__COUNT == 5)` 是第一道，
+但它只管数量，把断言一起改掉之后剩下的就是 `-Wswitch` 这道）。
+
+`init.c` 里那处 `UNREACHABLE()` 保持不动：它前面调的是 `noreturn` 的
+`boot_late()`，"执行不到这里"是真的，不是侥幸。
+
+不采用的几条，理由按项目实际情况：
+
+| 建议 | 为什么不做 |
+|---|---|
+| `__builtin_*_overflow` | 本项目所有尺寸/超时算术都是"在入口处限界、再减"，不是"算完再检测"：`start-timeout` / `stop-timeout` 卡在 3600000ms，`log-buffer-size` 卡在 1..1MiB 且拒 0，`APPEND` 宏先判 `off >= cap`，`control_render_catlog` 先判 `cap < o + 8`。没有一处会因缺内建而算错，加了只是多一层看不见的东西 |
+| `visibility("hidden")` | 单可执行 + 静态链接，没有对外导出符号，收益只到符号表大小 |
+| `__builtin_popcount` / `ctz` | 全项目没有位图扫描 |
+| `cleanup` | 同意：fd / pidfd / ring 的释放时机必须写在代码里看得见。`log_ring_release()` 就是这么来的 |
+| `packed` / `always_inline` / 内联汇编 / `__auto_type` | 不用 |
+
 ## 时间口径已定
 
 裸数字是**秒**（dinit 口径），`ms` 后缀写毫秒，`s` / `m` 后缀可选，认小数。
