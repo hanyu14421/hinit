@@ -396,7 +396,9 @@ jobs:
             -append "console=ttyS0 panic=-1 quiet" -nographic -no-reboot \
             -m 512 -smp 1 -nic none 2>&1 | tee boot.log || true
           grep -q "loaded 1 services" boot.log
-          grep -q "run-as 后端: file$" boot.log   # 静态 glibc：只有文件这一条，结尾不能是 +nss
+          # 静态 glibc：只有文件这一条。用 $ 锚住是因为 "file" 是 "file+nscd"
+          # 的子串；qemu 串口是 \r\n，得先 tr 掉 \r 才能用 $。
+          tr -d '\r' < boot.log | grep -q "run-as 后端: file$"
           grep -q "chain-to: /bin/chain" boot.log
           grep -q "chained: pid1=1 " boot.log   # $$=1 = 这个脚本就是 PID 1
           grep -qE "Power down|shutting down" boot.log
@@ -448,7 +450,7 @@ jobs:
             || { echo "::error::只启动过 $boots 次 —— SIGINT 没有走到 reboot(RB_AUTOBOOT)"; tail -40 reboot.log; exit 1; }
 
           # 每一轮都必须把服务真的带起来，不能是"重启了一个空壳"。
-          ok=$(grep -c "run-as 后端: file$" reboot.log || true)
+          ok=$(tr -d '\r' < reboot.log | grep -c "run-as 后端: file$" || true)
           test "$ok" -ge 2 \
             || { echo "::error::启动 $boots 次但只有 $ok 次真的加载了配置"; tail -40 reboot.log; exit 1; }
 
