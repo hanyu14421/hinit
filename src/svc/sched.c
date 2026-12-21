@@ -457,7 +457,7 @@ void reconcile(service_t *svcs, int n, uint64_t now)
              * 这里还是 UB（-O2 下可能静默落进相邻 case）。
              * 显式列出哨兵 S__COUNT，新增状态必然插在它前面 → 编译直接失败。 */
             case S__COUNT:
-                __builtin_trap();  /* state_go 只写 S_DOWN..S_FAILED */
+                TRAP();  /* state_go 只写 S_DOWN..S_FAILED */
             }
         }
 

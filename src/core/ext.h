@@ -44,6 +44,10 @@
 
 /* 内建：gcc 与 clang 都有 */
 #define UNREACHABLE()    __builtin_unreachable()
+/* 与 UNREACHABLE 的区别：unreachable 到不了就删代码，到了是 UB；
+ * trap 到不了是空操作，到了当场 SIGILL。哨兵 case（S__COUNT 这类
+ * "编译期才会来"的分支）必须用 TRAP，否则 -O2 把那行删了，什么都没发生。 */
+#define TRAP()           __builtin_trap()
 #define TYPEOF(x)        __typeof__(x)
 #define LIKELY(x)        __builtin_expect(!!(x), 1)
 #define UNLIKELY(x)      __builtin_expect(!!(x), 0)
