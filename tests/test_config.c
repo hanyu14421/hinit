@@ -1259,6 +1259,7 @@ int main(void)
     t_resolve_self();
     t_resolve_cycle();
 
+
     t_min();
     t_full();
     t_two_slots();

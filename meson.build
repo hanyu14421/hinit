@@ -177,6 +177,13 @@ test_sched = executable('test_sched',
 test('sched', test_sched, suite: 'unit')
 test('config', test_config, suite: 'unit')
 
+test_options = executable('test_options',
+  'tests/test_options.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/core/capiab.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
+  include_directories: inc,
+  c_args: nss_args,
+  override_options: ['b_ndebug=true'])
+test('options', test_options, suite: 'unit')
+
 test_syntax = executable('test_syntax',
   'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c', 'src/core/capiab.c',
   include_directories: inc,

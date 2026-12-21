@@ -1,4 +1,5 @@
 #include "svc/svclim.h"
+#include "svc/svcdef.h"
 #include "core/prim.h"
 #include "svc/svclex.h"
 
@@ -97,5 +98,41 @@ int svc_parse_ioprio(const char *v, const char *key, int *out,
         dat = (int)dv;
     }
     *out = (cls == 0) ? 0 : HINIT_IOPRIO_PRIO_VALUE(cls, dat);
+    return 0;
+}
+
+/* dinit 的 options 是"加法"的（manpage: options 属 set additively），
+ * 多行写下来是累加，所以这里只置位、不清零。 */
+int svc_apply_options(struct service *s, const char *v, const char *fname, int lineno,
+                      char *err, size_t errlen)
+{
+    char buf[256];
+    if (strlen(v) >= sizeof buf) {
+        perr(err, errlen, fname, lineno, "options 太长（上限 %zu）", sizeof buf - 1);
+        return -EINVAL;
+    }
+    memcpy(buf, v, strlen(v) + 1);
+
+    char *save = NULL;
+    int nseen = 0;
+    for (char *w = strtok_r(buf, " \t", &save); w; w = strtok_r(NULL, " \t", &save)) {
+        nseen++;
+        if (!strcmp(w, "no-new-privs"))              s->no_new_privs = 1;
+        else if (!strcmp(w, "signal-process-only"))  s->sig_proc_only = 1;
+        else if (!strcmp(w, "skippable"))            s->skippable     = 1;
+        else if (!strcmp(w, "start-interruptible"))  s->start_intr    = 1;
+        else {
+            /* 不认识的（含 hinit 明确拒绝的 always-chain / kill-all-on-stop /
+             * pass-cs-fd / runs-on-console / starts-on-console / shares-console /
+             * starts-log / starts-rwfs / unmask-intr）在这里就停,不要放过。 */
+            perr(err, errlen, fname, lineno,
+                 "options 里的 '%s' hinit 不实现（理由见 docs/dinit-compat.md）", w);
+            return -EINVAL;
+        }
+    }
+    if (nseen == 0) {
+        perr(err, errlen, fname, lineno, "options 是空的");
+        return -EINVAL;
+    }
     return 0;
 }

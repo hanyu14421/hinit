@@ -848,47 +848,14 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             s->oom_adj = (int)n;
 
         } else if (!strcmp(k, "rlimit-nofile")) {
-            /* soft[:hard]，只写一个则两者相同。不限写作 unlimited。 */
-            char soft[32];
-            const char *hard = NULL;
-            const char *colon = strchr(v, ':');
-            size_t slen = colon ? (size_t)(colon - v) : strlen(v);
-            if (slen == 0 || slen >= sizeof soft) {
-                perr(err, errlen, fname, lineno, "rlimit-nofile 格式：soft[:hard]");
+            /* 以前这里是 svc_parse_rlim 的 43 行副本：同一个 "soft[:hard]" 有两份
+             * 实现，于是 "100:" 在 nofile 上被当成 100、在 core 上报错。
+             * 合并之后只有一个判据，顺带把 svcdef.c 腾出空间给 options。 */
+            long rl[2] = { -1, -1 };
+            if (svc_parse_rlim(v, k, rl, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
-            }
-            memcpy(soft, v, slen);
-            soft[slen] = '\0';
-            if (colon && colon[1]) hard = colon + 1;
-
-            long a, b;
-            if (!strcmp(soft, "unlimited")) a = -2;   /* -2 = RLIM_INFINITY */
-            else {
-                char *e2 = NULL;
-                a = strtol(soft, &e2, 10);
-                if (!e2 || *e2 != '\0' || a < 0) {
-                    perr(err, errlen, fname, lineno, "rlimit-nofile soft 非法 '%s'", soft);
-                    return -EINVAL;
-                }
-            }
-            b = a;
-            if (hard) {
-                if (!strcmp(hard, "unlimited")) b = -2;
-                else {
-                    char *e3 = NULL;
-                    b = strtol(hard, &e3, 10);
-                    if (!e3 || *e3 != '\0' || b < 0) {
-                        perr(err, errlen, fname, lineno, "rlimit-nofile hard 非法 '%s'", hard);
-                        return -EINVAL;
-                    }
-                }
-            }
-            if (b >= 0 && a >= 0 && b < a) {
-                perr(err, errlen, fname, lineno, "rlimit-nofile hard 小于 soft");
-                return -EINVAL;
-            }
-            s->nofile_soft = a;
-            s->nofile_hard = b;
+            s->nofile_soft = rl[0];
+            s->nofile_hard = rl[1];
 
         } else if (!strcmp(k, "rlimit-core")) {
             if (svc_parse_rlim(v, k, s->rl_core, fname, lineno, err, errlen) < 0)
@@ -911,6 +878,12 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             else if (!strcmp(k, "start-interruptible"))   s->start_intr    = b;
             else                                          s->skippable     = b;
 
+        } else if (!strcmp(k, "options")) {
+            /* dinit 把 several 行为塞进这一个键：options = runs-on-console 之类。
+             * 不认它的话，几乎每份 dinit 服务文件都会在 hinit 里报"未知键"。 */
+            if (svc_apply_options(s, v, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+
         } else if (!strcmp(k, "ioprio")) {
             if (svc_parse_ioprio(v, k, &s->ioprio, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
@@ -919,7 +892,9 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             /* IAB 记法，见 capabilities(7)。`+=` 是真的追加，`=` 是覆盖 ——
              * dinit 口径：从那边抄来的多行配置都按追加算的话，权限会多一圈。 */
             if (caps_parse(v, &s->caps, plus, err, errlen) < 0) return -EINVAL;
-        } else if (!strcmp(k, "securebits")) {
+        } else if (!strcmp(k, "securebits") || !strcmp(k, "secure-bits")) {
+            /* dinit manpage 两处写法都出现：属性头写 securebits，`+=` 那条写
+             * secure-bits。同一份文档两种拼法，认它就完了。 */
             if (secbits_parse(v, &s->secbits, plus, err, errlen) < 0) return -EINVAL;
         } else if (!strcmp(k, "log-type")) {
             if (log_type_set(s, v, fname, lineno, err, errlen) < 0) return -EINVAL;

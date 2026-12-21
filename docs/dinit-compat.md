@@ -585,6 +585,47 @@ gcc 16.2.1 和 chimera 的 clang 23.1.7 都是这样。
   scripted / recovering / ready-notification 各分支的 return 之前，所以每一类
   服务成功启动时都会清掉。
 
+## dinit 的语法：`options` 这个键以前根本没有
+
+之前逐键对的是"键名有没有实现"，漏了一件更基础的事：**dinit 把一批行为塞进
+`options = a b c` 这一个键**，而 hinit 早期把其中四项做成了独立键。于是真实
+dinit 服务文件（几乎每份都写着 `options = ...`）在 hinit 里会撞"未知键"，
+整份配置直接拒绝加载 —— 键名对得上，语法对不上，等于没对上。
+
+dinit 的 options 取值一共 13 个，hinit 的处理分两种：
+
+| options 取值 | hinit |
+|---|---|
+| `no-new-privs` | 生效（映射到同名字段） |
+| `signal-process-only` | 生效 |
+| `skippable` | 生效 |
+| `start-interruptible` | 生效 |
+| `always-chain` / `kill-all-on-stop` / `pass-cs-fd` | 报错：不实现 |
+| `runs-on-console` / `starts-on-console` / `shares-console` / `starts-log` / `starts-rwfs` / `unmask-intr` | 报错：console 家族未实现 |
+
+没实现的一律**报错**，不静默忽略：忽略等于让用户以为他要的隔离或日志行为
+已经生效了。错误信息里直接点出选项名，并指向这份文档。
+
+`options` 是加法语义（dinit manpage：options 属 set additively），多行写下来
+累加，所以只置位、不清零。独立的 `no-new-privs = true` 之类照旧能用 ——
+两条路通向同一个字段。
+
+顺带两处拼写/语义对齐：
+
+- **`secure-bits`**。dinit manpage 里这个键出现两种拼法：属性头写
+  `securebits`，`+=` 那条写 `secure-bits`。现在两种都认。
+- **`rlimit-nofile` 合并到 `svc_parse_rlim`**。原来 nofile 有一份 43 行副本，
+  于是 `100:` 这个写法在 nofile 上被静默当成 `100`（hard 被猜成跟 soft 一样），
+  在 core 上报"`:` 后面没有值"。同一个语法两个结论。合并之后只有一个判据。
+
+**还没对上的（明确列出，不是忘了）：**
+
+- `failure-conditions = {none | process-stops | process-fails}`。这是语义层：
+  `process-fails` 下收到 SIGTERM 算"故意终止"、不算失败，而 hinit 现在把
+  任何信号都算失败。改了它，停机判定会跟着变 —— 这个要单独定，没有顺手改。
+- `depends-on.d` / `waits-for.d` / `depends-ms.d`（读目录当依赖列表）。
+- `pass-cs-fd`、`console` 五键、`unmask-intr`。
+
 ## 编译器扩展：只用能换到"更早发现"的那几条
 
 一份外部清单把 GNU 扩展排成三档建议采用。逐条对过代码之后的结论是：
