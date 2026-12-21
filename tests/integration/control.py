@@ -685,6 +685,15 @@ with open(os.path.join(bufcfg, "b1.conf"), "w") as f:
 with open(os.path.join(bufcfg, "b2.conf"), "w") as f:
     f.write('type = process\nlog-type = buffer\nlog-buffer-size = 100\n'
             'command = /bin/sh -c "seq 1 50; sleep 30"\n')
+with open(os.path.join(bufcfg, "b3.conf"), "w") as f:
+    # 200 行 ~600 字节：缓冲装得下全部，但 catlog 一次只回 512 字节。
+    # 这一条专门盯"取最新还是取最旧"—— 容量 100 的 b2 装得下时两种实现一样。
+    f.write('type = process\nlog-type = buffer\nlog-buffer-size = 4000\n'
+            'command = /bin/sh -c "seq 1 200; sleep 30"\n')
+with open(os.path.join(bufcfg, "b4.conf"), "w") as f:
+    # 给 reload 用：先 buffer、再 none、再 buffer。旧历史不该在换回来时复活。
+    f.write('type = process\nlog-type = buffer\nlog-buffer-size = 4000\n'
+            'command = /bin/sh -c "seq 1 5; sleep 30"\n')
 with open(os.path.join(bufcfg, "n1.conf"), "w") as f:
     f.write('type = process\nlog-type = none\ncommand = /bin/sleep 30\n')
 bsock = os.path.join(tmp, "buf.sock")
@@ -725,6 +734,49 @@ for _ in range(120):
     time.sleep(0.05)
 ok("50\n" in b2out, "最新一行还在（%r）" % b2out[-40:])
 ok("1\n2\n" not in b2out, "容量满了以后最旧的被顶掉，不是无限攒")
+
+# b3：catlog 必须落在最新端。取最旧的实现会返回 1..87，看起来也"有内容"
+b3out = ""
+for _ in range(120):
+    b3out = ctl12("catlog", "b3").stdout
+    if "200" in b3out:
+        break
+    time.sleep(0.05)
+ok("\n200\n" in b3out, "catlog 给的是最后一行（尾部是 %r）" % b3out[-12:])
+ok("1\n2\n" not in b3out, "catlog 不含最早的行")   # seq 从 1 开始，取最旧时开头就是这句
+ok(b3out.startswith("hinitctl:") is False, "没有多余的 stderr 混进 stdout")
+
+# b4：reload 把 log-type 换掉之后，旧的历史缓冲必须已经还掉。
+#     留着的话，切回 buffer 时 catlog 会突然吐出一屏"服务刚写过"的过期日志。
+b4out = ""
+for _ in range(120):
+    b4out = ctl12("catlog", "b4").stdout
+    if "5\n" in b4out:
+        break
+    time.sleep(0.05)
+ok(b4out.count("\n") == 5, "b4 缓冲里有 seq 的五行（%r）" % b4out[:40])
+
+def bw4(body):
+    with open(os.path.join(bufcfg, "b4.conf"), "w") as f:
+        f.write(body)
+
+bw4('type = process\nlog-type = none\ncommand = /bin/sh -c "seq 1 5; sleep 30"\n')
+ok(ctl12("reload").returncode == 0, "reload 成 none 成功")
+gone = False
+for _ in range(80):
+    if ctl12("catlog", "b4").returncode != 0:
+        gone = True
+        break
+    time.sleep(0.05)
+ok(gone, "换成 none 之后 catlog 明确拒绝")
+
+bw4('type = process\nlog-type = buffer\nlog-buffer-size = 4000\n'
+    'command = /bin/sh -c "seq 1 5; sleep 30"\n')
+ok(ctl12("reload").returncode == 0, "reload 回 buffer 成功")
+time.sleep(0.3)          # 服务在 sleep，不会有新输出
+r4 = ctl12("catlog", "b4")
+ok(r4.returncode == 0, "换回 buffer 后 catlog 可用（%r）" % r4.stdout[:80])
+ok(r4.stdout == "", "换回 buffer 后旧历史没有复活（%r）" % r4.stdout[:80])
 
 # 没配 buffer 的服务：明确拒绝，不返回空串
 r = ctl12("catlog", "n1")

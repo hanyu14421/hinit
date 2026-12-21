@@ -137,6 +137,61 @@ int main(void)
     n = log_buf_read(&b, got, sizeof got);
     ok(n == 0, "空缓冲返回 0 而不是垃圾");
 
+    /* ---- log_buf_tail：catlog 要的是"最近"，不是"最早" ----
+     * 上一版 catlog 用 log_buf_read，从最旧开始拷 cap-1 字节：缓冲 4000、
+     * 只给 512 时它返回的是一段早已过时的历史，还自称 truncated=false。 */
+    memset(&b, 0, sizeof b);
+    b.name = "b";
+    b.log_bsize_cfg = 4000;
+    for (int i = 0; i < 60; i++) {
+        char ln[32];
+        const int len = snprintf(ln, sizeof ln, "line-%02d", i);
+        log_buf_append(&b, ln, (size_t)len);
+    }
+    int sk = 0;
+    n = log_buf_tail(&b, got, 200, &sk);
+    ok(n > 0 && n <= 199, "tail 不超出容量");
+    ok(strstr(got, "line-59") != NULL, "tail 给的是最后一条");
+    ok(strstr(got, "line-00") == NULL, "tail 不含最早的");
+    ok(sk == 1, "被截断时置 skipped");
+    ok(got[0] == 'l', "tail 首字符落在行首");
+
+    char big[1024];
+    sk = 0;
+    n = log_buf_tail(&b, big, sizeof big, &sk);
+    ok(sk == 0, "装得下时不报截断");
+    ok(strstr(big, "line-00") && strstr(big, "line-59"), "装得下时首尾都在");
+    log_ring_release(&b);
+
+    /* ---- 不等长行交错覆盖：首行必须是完整的 ----
+     * 按字节覆盖时最旧位置可能落在某行中间，读出来就是一句残句。
+     * 一个固定容量可能恰好对齐（那样这条判据就是摆设），所以扫一串容量：
+     * 只要有一个容量的首行拼不出整行，就说明没做行对齐。 */
+    static const char *const L[] = { "alpha", "bb", "charlie-charlie", "ddddddd", "e" };
+    int all_known = 1, saw_cut = 0;
+    for (unsigned cap_try = 31; cap_try <= 47; cap_try++) {
+        memset(&b, 0, sizeof b);
+        b.name = "b";
+        b.log_bsize_cfg = cap_try;
+        for (int r = 0; r < 60; r++)
+            log_buf_append(&b, L[r % 5], strlen(L[r % 5]));
+
+        sk = 0;
+        n = log_buf_tail(&b, got, 24, &sk);
+        if (sk) saw_cut = 1;
+        if (n > 0) {
+            const char *nl = strchr(got, '\n');
+            const size_t fl = nl ? (size_t)(nl - got) : n;
+            int known = 0;
+            for (int k = 0; k < 5; k++)
+                if (strlen(L[k]) == fl && memcmp(got, L[k], fl) == 0) known = 1;
+            if (!known) all_known = 0;
+        }
+        log_ring_release(&b);
+    }
+    ok(saw_cut, "小容量覆盖后确实产生了截断（否则这组判据没在测东西）");
+    ok(all_known, "17 个容量下首行都是完整的一行，不是残句");
+
     printf("consume: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

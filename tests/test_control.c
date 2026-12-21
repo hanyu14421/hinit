@@ -1,5 +1,6 @@
 /* control_respond 的 oracle：纯字符串进，纯字符串出，不需要 socket。 */
 #include "svc/control.h"
+#include "svc/svclog.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -103,6 +104,56 @@ int main(void)
     memset(longp, 'a', sizeof longp - 1);
     longp[sizeof longp - 1] = '\0';
     OK(control_listen(longp) == -ENAMETOOLONG);
+
+    /* ---- catlog 的线协议：日志是任意字节流，不能直接进 JSON 字符串 ---- */
+    {
+        service_t cs;
+        memset(&cs, 0, sizeof cs);
+        cs.name = "svc";
+        cs.out_mode = OUT_BUFFER;
+
+        /* 里面有一个孤立的 0xFF —— 严格 JSON 解析器读到它就该报错。
+         * 这个用例存在的理由：日志来自外部进程，不是我们生成的文本。 */
+        /* append 会补一个换行，这里不自己带 —— 否则比对时要多算一个字节 */
+        const char bomb[] = "ok\n\xff\xfe" "end";
+        const char want[] = "ok\n\xff\xfe" "end\n";   /* log_buf_append 补的换行 */
+        log_buf_append(&cs, bomb, sizeof bomb - 1);
+
+        char resp[4096];
+        OK(control_render_catlog(&cs, resp, sizeof resp) == 0);
+        OK(strstr(resp, "\"truncated\":false") != NULL);
+        OK(strstr(resp, "log_b64") != NULL);
+
+        /* 独立解一遍（不复用被测的编码器，否则两个错误能互相抵消） */
+        const char *p = strstr(resp, "\"log_b64\":\"");
+        OK(p != NULL);
+        if (p) {
+            static const char T[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            char back[64];
+            size_t bn = 0;
+            unsigned acc = 0;
+            int nbits = 0;
+            for (p += 11; *p && *p != '"'; p++) {
+                const char *hit = strchr(T, *p);
+                if (!hit) continue;
+                acc = (acc << 6) | (unsigned)(hit - T);
+                nbits += 6;
+                if (nbits >= 8 && bn < sizeof back) {
+                    nbits -= 8;
+                    back[bn++] = (char)((acc >> nbits) & 0xff);
+                }
+            }
+            OK(bn == sizeof want - 1);
+            OK(bn == sizeof want - 1 && memcmp(back, want, bn) == 0);
+        }
+
+        /* 输出缓冲小到装不下：返回错误而不是越界写（ASAN 会抓越界，
+         * 但下溢那种写法在某些容量下会先算出一个巨大的 size_t） */
+        OK(control_render_catlog(&cs, resp, 40) < 0);
+        OK(control_render_catlog(&cs, resp, 8) < 0);
+        log_ring_release(&cs);
+    }
 
     printf("control: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

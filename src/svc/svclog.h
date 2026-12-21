@@ -32,8 +32,14 @@ void log_buf_append(service_t *s, const char *line, size_t n);
  * 之后要调 —— 一个"只增不减"的分配点，sanitizer 一定会指出来。 */
 void log_ring_release(service_t *s);
 
-/* 把缓冲内容按"从旧到新"拷进 out（带换行），返回拷贝的字节数（可能被截断）。 */
+/* 把缓冲内容按"从旧到新"拷进 out（带换行），返回拷贝的字节数（可能被截断）。
+ * 这是"从最旧的开始给"—— 适合 dump 全量，不适合 catlog。 */
 size_t log_buf_read(const service_t *s, char *out, size_t cap);
+
+/* 取"最新的那一段"，并且起点一定落在整行上。
+ * catlog 的语义是最近发生了什么：给最旧的 1 KiB 等于给一段已经过时的历史，
+ * 还占着 truncated=false 的位置。*skipped 告诉调用方整行对齐时丢过东西。 */
+size_t log_buf_tail(const service_t *s, char *out, size_t cap, int *skipped);
 
 /* 配置期校验：
  *   ① consumer-of 指向的服务必须存在且 log-type = pipe；

@@ -191,31 +191,25 @@ int main(int argc, char **argv)
     char resp[RESP_MAX];
     if (talk(sock, req, resp, sizeof resp) < 0) return 1;
 
-    /* catlog 回的是一段 JSON，但人要看的是日志本身：取出 log 字段、
-     * 还原转义后直接打。仍然按 ok 决定退出码 —— 是错的命令就得让脚本看得见。 */
+    /* catlog 回的是一段 JSON，日志本体是 Base64（任意字节流塞不进 JSON
+     * 字符串：一个孤立的 0xFF 就让整条记录变成非法 UTF-8）。这里只做解码。 */
     if (!strcmp(c, "catlog") && strstr(resp, "\"ok\":true")) {
         if (strstr(resp, "\"truncated\":true"))
-            fprintf(stderr, "hinitctl: 只显示最近一段，缓冲里更早的被覆盖了\n");
-        const char *p = strstr(resp, "\"log\":\"");
+            fprintf(stderr, "hinitctl: 只显示最近一段，更早的被环形缓冲覆盖了\n");
+        const char *p = strstr(resp, "\"log_b64\":\"");
         if (p) {
-            for (p += 7; *p && *p != '"'; p++) {
-                if (*p != '\\') { putchar(*p); continue; }
-                if (!*++p) break;
-                switch (*p) {
-                case 'n': putchar('\n'); break;
-                case 't': putchar('\t'); break;
-                case 'r': putchar('\r'); break;
-                case 'u': {
-                    unsigned v = 0;
-                    for (int k = 1; k <= 4 && p[k]; k++) {
-                        const char h = p[k];
-                        v = v * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
-                    }
-                    p += 4;
-                    putchar((int)(v & 0xff));
-                    break;
-                }
-                default: putchar(*p);   /* \" 和 \\ 落这里 */
+            static const char T[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            unsigned acc = 0;
+            int nbits = 0;
+            for (p += 11; *p && *p != '"'; p++) {
+                const char *q = (*p == '=') ? NULL : strchr(T, *p);
+                if (!q) continue;                    /* '=' 和垃圾字符都跳过 */
+                acc = (acc << 6) | (unsigned)(q - T);
+                nbits += 6;
+                if (nbits >= 8) {
+                    nbits -= 8;
+                    putchar((int)((acc >> nbits) & 0xff));
                 }
             }
         }

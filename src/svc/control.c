@@ -334,46 +334,66 @@ static size_t json_esc(char *dst, size_t cap, const char *src, size_t n)
     return o;
 }
 
+/* 日志是任意字节流，JSON 字符串要求合法 Unicode。一个孤立的 0xFF 就能让
+ * 整条 NDJSON 变成非法 UTF-8，而"不合法字节"没有正确的转义写法 ——
+ * 转 \u00ff 是把字节 0xFF 改写成 U+00FF，转 U+FFFD 是静默丢信息。
+ * 唯一无损又协议安全的是 Base64。 */
+static size_t b64_enc(char *dst, size_t cap, const char *src, size_t n)
+{
+    static const char T[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0, i = 0;
+
+    for (; i + 3 <= n; i += 3) {
+        if (o + 4 > cap) return o;
+        const unsigned v = ((unsigned char)src[i] << 16)
+                         | ((unsigned char)src[i + 1] << 8)
+                         | (unsigned char)src[i + 2];
+        dst[o++] = T[(v >> 18) & 63];
+        dst[o++] = T[(v >> 12) & 63];
+        dst[o++] = T[(v >> 6) & 63];
+        dst[o++] = T[v & 63];
+    }
+    if (i < n && o + 4 <= cap) {   /* 尾巴 1~2 字节，补 '=' */
+        const unsigned v = ((unsigned char)src[i] << 16)
+                         | ((i + 1 < n ? (unsigned char)src[i + 1] : 0u) << 8);
+        dst[o++] = T[(v >> 18) & 63];
+        dst[o++] = T[(v >> 12) & 63];
+        dst[o++] = (i + 1 < n) ? T[(v >> 6) & 63] : '=';
+        dst[o++] = '=';
+    }
+    return o;
+}
+
 int control_render_catlog(const service_t *s, char *out, size_t cap)
 {
-    /* 控制面一次回 4 KiB，环形缓冲可以到 1 MiB —— 装不下。所以给的是
-     * "尾部整行"，并且截断了就明说：一个看起来完整、其实少了一半的日志
-     * 比明确说"只给了最后 N 字节"更难查问题。 */
-    enum { RAW_CAP = 1024 };
+    /* 控制面一次回 4 KiB，环形缓冲可以到 1 MiB —— 装不下。给的是**最新**的
+     * 一段（`log_buf_tail` 保证起点落在整行上），base64 后仍远小于 4 KiB。
+     * 截断了就置 truncated，不假装那是全部。 */
+    enum { RAW_CAP = 512 };
     char raw[RAW_CAP];
-    const size_t got = log_buf_read(s, raw, sizeof raw);
-
-    size_t n = got;
-    int cut = s->log_used > got;   /* 缓冲里还有更早的没进来 */
-
-    if (cut) {
-        const char *nl = memchr(raw, '\n', n);
-        if (nl) {                    /* 丢掉被切半的第一行，不吐残行 */
-            const size_t skip = (size_t)(nl + 1 - raw);
-            n -= skip;
-            memmove(raw, nl + 1, n);
-        }
-    }
+    int cut = 0;
+    const size_t got = log_buf_tail(s, raw, sizeof raw, &cut);
 
     char name[128];
     const size_t nneed = json_esc(NULL, 0, s->name, strlen(s->name));
     (void)json_esc(name, sizeof name, s->name, strlen(s->name));
     name[nneed < sizeof name ? nneed : sizeof name - 1] = '\0';
 
-    const int hw = snprintf(out, cap, "{\"ok\":true,\"name\":\"%s\",\"log\":\"", name);
+    const int hw = snprintf(out, cap,
+        "{\"ok\":true,\"name\":\"%s\",\"bytes\":%zu,\"truncated\":%s,\"log_b64\":\"",
+        name, s->log_used, cut ? "true" : "false");
     if (hw < 0 || (size_t)hw >= cap) return -ENOSPC;
 
+    /* 收尾是 "\"}\n" 三个字节 + NUL。容量不够就明确失败 ——
+     * 不再出现"在 0 上减一"的下溢：那会让 out + o 直接飞出去。 */
     size_t o = (size_t)hw;
-    const size_t esc_cap = (cap > o + 64) ? cap - o - 64 : 0;   /* 留够收尾 */
-    const size_t need = json_esc(NULL, 0, raw, n);
-    const size_t w = esc_cap ? json_esc(out + o, esc_cap, raw, n) : 0;
-    o += (w < esc_cap) ? w : esc_cap - 1;
+    if (cap < o + 4 + 4) return -ENOSPC;
+    const size_t room = (cap - o - 4) & ~(size_t)3;
+    if (room < ((got + 2) / 3) * 4) return -ENOSPC;  /* 装不下就报错，不写半截 */
 
-    if (need > esc_cap - 1) cut = 1;
-    if (w >= esc_cap) o = (size_t)hw + esc_cap - 1;
-
-    const int tw = snprintf(out + o, cap - o, "\",\"bytes\":%zu,\"truncated\":%s}\n",
-                            s->log_used, cut ? "true" : "false");
+    o += b64_enc(out + o, room, raw, got);
+    const int tw = snprintf(out + o, cap - o, "\"}\n");
     if (tw < 0 || (size_t)tw >= cap - o) return -ENOSPC;
     return 0;
 }

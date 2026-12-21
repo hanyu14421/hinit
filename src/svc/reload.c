@@ -37,14 +37,22 @@ static void keep_runtime(service_t *dst, service_t *src)
     memcpy(dst->out_buf, src->out_buf, sizeof dst->out_buf);
     dst->out_len           = src->out_len;
 
-    /* 环形缓冲是 malloc 的，不指向 cfg 的存储，直接搬。搬完把源清空 ——
-     * 两个槽指着同一块内存，谁先被回收另一个就成了悬空的。 */
-    dst->log_ring = src->log_ring;
-    dst->log_cap  = src->log_cap;
-    dst->log_used = src->log_used;
-    dst->log_wpos = src->log_wpos;
-    src->log_ring = NULL;
-    src->log_cap  = src->log_used = src->log_wpos = 0;
+    /* 环形缓冲是 malloc 的，不指向 cfg 的存储，搬地址而不是复制 —— 复制会
+     * 变成两块内存各存半份历史，源槽回收时把目标那份一起 free 掉。
+     *
+     * 但只在**两边都还是 buffer** 时才搬：log-type 改掉了还留着这份历史，
+     * 改回来时一屏过期的日志会突然重现（catlog 看起来像"服务刚写过"）。
+     * 模式变了就把旧的还掉，等于"换了个模式，历史从空开始"。 */
+    if (dst->out_mode == OUT_BUFFER && src->out_mode == OUT_BUFFER) {
+        dst->log_ring = src->log_ring;
+        dst->log_cap  = src->log_cap;
+        dst->log_used = src->log_used;
+        dst->log_wpos = src->log_wpos;
+        src->log_ring = NULL;
+        src->log_cap  = src->log_used = src->log_wpos = 0;
+    } else {
+        log_ring_release(src);
+    }
 }
 
 /* 同表内搬槽：把 src 的全套存储、配置、运行时搬到 dst，并把指针重新指向

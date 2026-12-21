@@ -162,6 +162,38 @@ void log_ring_release(service_t *s)
     s->log_cap = s->log_used = s->log_wpos = 0;
 }
 
+size_t log_buf_tail(const service_t *s, char *out, size_t cap, int *skipped)
+{
+    if (skipped) *skipped = 0;
+    if (!s->log_ring || s->log_used == 0 || cap < 2) return 0;
+
+    const int full = (s->log_used == s->log_cap);
+    const size_t start = full ? s->log_wpos : 0;
+
+    /* 先定位"最后 cap-1 字节"的物理起点，再往后挪到行首。 */
+    size_t skip = (s->log_used > cap - 1) ? s->log_used - (cap - 1) : 0;
+
+    /* 起点必须落在行首：前一字节是 '\n'。唯一不需要判的是"没写满且跳过 0 个"
+     * —— 那时物理 0 就是第一行的开头。 */
+    int aligned = 0;
+    while (skip < s->log_used) {
+        const size_t at   = (start + skip) % s->log_cap;
+        const size_t prev = (at + s->log_cap - 1) % s->log_cap;
+        if ((!full && skip == 0) || s->log_ring[prev] == '\n') { aligned = 1; break; }
+        skip++;
+    }
+    if (!aligned) return 0;    /* 整段都是残行，宁可给空也不给半行 */
+
+    size_t take = s->log_used - skip;
+    if (take > cap - 1) { take = cap - 1; if (skipped) *skipped = 1; }
+    if (skip > 0 && skipped) *skipped = 1;
+
+    for (size_t i = 0; i < take; i++)
+        out[i] = s->log_ring[(start + skip + i) % s->log_cap];
+    out[take] = '\0';
+    return take;
+}
+
 size_t log_buf_read(const service_t *s, char *out, size_t cap)
 {
     if (!s->log_ring || s->log_used == 0 || cap == 0) return 0;
