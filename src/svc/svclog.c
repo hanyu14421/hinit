@@ -7,7 +7,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "svc/svcid.h"
 #include "svc/svclex.h"
+#include "svc/svcdef.h"
 
 int log_type_set(service_t *s, const char *v, const char *fname, int lineno,
                  char *err, size_t errlen)
@@ -207,4 +209,65 @@ size_t log_buf_read(const service_t *s, char *out, size_t cap)
         out[i] = s->log_ring[(start + i) % s->log_cap];
     out[want] = '\0';
     return want;
+}
+
+/* dinit 的 log 一族：log-type / log-buffer-size / consumer-of / logfile /
+ * logfile-permissions / logfile-uid|gid。放在这里而不是 svcdef.c，因为
+ * svcdef.c 顶到 1300 行上限了 —— 而且它们本来就和 svclog.c 的其余部分
+ * 是一件事。pos 是 cfg 里的槽位号（consstr/logfile 都要落进 cfg）。 */
+int svc_parse_log_key(const char *k, const char *v, service_t *s, config_t *cfg,
+                      int pos, int plus, const char *fname, int lineno,
+                      char *err, size_t errlen)
+{
+    (void)plus;                          /* log 一族没有 += 语义，恒为追加 */
+    if (!strcmp(k, "log-type")) {
+        if (log_type_set(s, v, fname, lineno, err, errlen) < 0) return -EINVAL;
+
+    } else if (!strcmp(k, "log-buffer-size")) {
+        if (log_buffer_size_set(s, v, fname, lineno, err, errlen) < 0)
+            return -EINVAL;
+
+    } else if (!strcmp(k, "consumer-of")) {
+        /* 消费另一个服务的输出（它必须是 log-type = pipe）。
+         * 名字长度上限和别的名字字段一致。 */
+        if (!*v || strlen(v) >= sizeof cfg->consstr[pos]) {
+            perr(err, errlen, fname, lineno, "consumer-of 的服务名太长或为空");
+            return -EINVAL;
+        }
+        memcpy(cfg->consstr[pos], v, strlen(v) + 1);
+        s->consumer_of = cfg->consstr[pos];
+
+    } else if (!strcmp(k, "logfile")) {
+        if (strlen(v) >= sizeof cfg->logfile[pos]) {
+            perr(err, errlen, fname, lineno, "logfile 路径太长");
+            return -EINVAL;
+        }
+        memcpy(cfg->logfile[pos], v, strlen(v) + 1);
+        s->log_file = cfg->logfile[pos];
+
+    } else if (!strcmp(k, "logfile-permissions")) {
+        char *e5 = NULL;
+        const unsigned long m = strtoul(v, &e5, 8);
+        if (!e5 || *e5 != '\0' || m > 07777UL) {
+            perr(err, errlen, fname, lineno,
+                 "logfile-permissions 要八进制权限（如 0640），得到 '%s'", v);
+            return -EINVAL;
+        }
+        s->log_mode = (unsigned)m;
+
+    } else if (!strcmp(k, "logfile-uid") || !strcmp(k, "logfile-gid")) {
+        const int is_uid = (k[9] == 'u');
+        uid_t u = (uid_t)-1;
+        gid_t g = (gid_t)-1;
+        if (svc_lookup_id(v, is_uid, &u, &g) < 0) {
+            perr(err, errlen, fname, lineno,
+                 "%s 找不到 '%s'（查 /etc/passwd、/etc/group，或写数字）", k, v);
+            return -EINVAL;
+        }
+        if (is_uid) s->log_uid = u;
+        else        s->log_gid = g;
+    } else {
+        return 0;                        /* 不是 log 族的键 */
+    }
+    return 1;                            /* 认了 */
 }

@@ -151,7 +151,7 @@ test_spawn = executable('test_spawn',
 test('spawn', test_spawn, suite: 'unit')
 
 test_console = executable('test_console',
-  'tests/test_console.c', 'src/svc/console.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/svcdef.c', 'src/svc/subst.c',
+  'tests/test_console.c', 'src/svc/console.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/svcid.c', 'src/svc/svcdef.c', 'src/svc/subst.c',
   'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c',
   'src/core/prim.c', 'src/core/parse.c', 'src/core/state.c', 'src/core/capiab.c',
   include_directories: inc)
@@ -190,6 +190,13 @@ test_subst = executable('test_subst',
   override_options: ['b_ndebug=true'])
 test('subst', test_subst, suite: 'unit')
 
+test_cmdsubst = executable('test_cmdsubst',
+  'tests/test_cmdsubst.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/sock.c', 'src/svc/subst.c', 'src/core/capiab.c', 'src/svc/reload.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c',
+  include_directories: inc,
+  c_args: nss_args,
+  override_options: ['b_ndebug=true'])
+test('cmdsubst', test_cmdsubst, suite: 'unit')
+
 test_syntax = executable('test_syntax',
   'tests/test_syntax.c', 'src/svc/svcdef.c', 'src/svc/svcid.c', 'src/svc/svclim.c', 'src/svc/svccon.c', 'src/svc/svclog.c', 'src/svc/console.c', 'src/svc/svclex.c', 'src/svc/svcdeps.c', 'src/svc/subst.c', 'src/core/prim.c', 'src/core/state.c', 'src/core/parse.c', 'src/core/capiab.c',
   include_directories: inc,
@@ -206,7 +213,8 @@ test('consume', test_consume, suite: 'unit')
 
 test_control = executable('test_control',
   'tests/test_control.c', 'src/svc/control.c', 'src/svc/sock.c',
-  'src/svc/svclog.c', 'src/svc/svclex.c', 'src/core/state.c',
+  'src/svc/svclog.c', 'src/svc/svcid.c', 'src/svc/svclex.c', 'src/core/state.c',
+  'src/core/prim.c', 'src/core/parse.c', 'src/core/capiab.c',
   include_directories: inc,
   override_options: ['b_ndebug=true'])
 

@@ -46,6 +46,13 @@ size_t log_buf_tail(const service_t *s, char *out, size_t cap, int *skipped);
  *   ② consumer 自己只能 process / bgprocess（scripted 跑完就退，接不住）。 */
 int log_check_cfg(config_t *cfg, char *err, size_t errlen);
 
+/* dinit 的 log 一族键（log-type / log-buffer-size / consumer-of / logfile /
+ * logfile-permissions / logfile-uid|gid）。返回 1 = 认了，0 = 不是这一族，
+ * 负数 = 报错（错误已写进 err）。pos 是 cfg 里的槽位号。 */
+int svc_parse_log_key(const char *k, const char *v, service_t *s, config_t *cfg,
+                      int pos, int plus, const char *fname, int lineno,
+                      char *err, size_t errlen);
+
 /* 启动被消费的服务时取一个写端（没有管道就建一条）。返回 fd 或 -errno。
  * 调用方用完要 close —— 那是给子进程的副本，不是仓库里那根。 */
 int log_pipe_write_end(service_t *s);

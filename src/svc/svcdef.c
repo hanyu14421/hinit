@@ -546,10 +546,23 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
          * 服务参数取名字里的 @ 之后部分（实例名 base@arg）。 */
         const char *sarg = strchr(name, '@');
         sarg = sarg ? sarg + 1 : NULL;
-        char vsub[1024];      /* 一个值比单个参数长（command 一整行），别按参数量它 */
-        if (v && subst_value(v, vsub, sizeof vsub, sarg, err, errlen, lineno) < 0)
+        char vsub[512];       /* 单值键的值，不按单个参数（128）量它 */
+        /* command / stop-command 走后面那次"分词后逐项替换" —— dinit 就是
+         * 这个顺序，含空格的变量值因此不会把参数撑成两个。 */
+        const int is_cmd = !strcmp(k, "command") || !strcmp(k, "stop-command");
+        if (v && !is_cmd && subst_value(v, vsub, sizeof vsub, sarg, err, errlen, lineno) < 0)
             return -EINVAL;
-        if (v) v = vsub;
+        if (v && !is_cmd) v = vsub;
+
+        /* log 一族先试（svclog.c —— svcdef.c 到 1300 行上限了）。
+         * 必须在链外：放在 else-if 里，函数返回负数时的错误会被当成
+         * "这个键不认识"继续往下走，于是"八进制写错"变成"未知键"。 */
+        {
+            const int lr = svc_parse_log_key(k, v, s, cfg, idx, plus, fname, lineno,
+                                             err, errlen);
+            if (lr < 0) return -EINVAL;
+            if (lr > 0) goto next_line;
+        }
 
         /* console 那组键先试。它们和其余键没有先后关系，单独一个函数 ——
          * 但必须在链外调用：放进 else-if 里，第一个不匹配的键就会把 cr
@@ -581,6 +594,8 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             int r = lex_split(v, cfg->args[idx], cfg->argv[idx], "command",
                                err, errlen, lineno);
             if (r < 0) return r;
+            if (subst_argv(cfg->args[idx], cfg->argv[idx], sarg, err, errlen, lineno) < 0)
+                return -EINVAL;
             s->argv  = cfg->argv[idx];
             ctx->have_cmd = 1;
 
@@ -681,7 +696,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                 for (size_t t = 0; t < sizeof tab / sizeof tab[0]; t++)
                     if (!strcmp(nm, tab[t].n)) { s->term_sig = tab[t].v; got = 1; break; }
                 if (!got) {
-                    perr(err, errlen, fname, lineno, "term-signal 不认识 '%s'", v);
+                    perr(err, errlen, fname, lineno, "term-signal 不认识 '%.64s'", v);
                     return -EINVAL;
                 }
             }
@@ -787,6 +802,9 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             if (lex_split(v, cfg->stop_args[idx], cfg->stop_argv[idx], "stop-command",
                           err, errlen, lineno) < 0)
+                return -EINVAL;
+            if (subst_argv(cfg->stop_args[idx], cfg->stop_argv[idx], sarg,
+                           err, errlen, lineno) < 0)
                 return -EINVAL;
             s->stop_argv = cfg->stop_argv[idx];
             ctx->have_stop_cmd = 1;
@@ -921,53 +939,6 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             /* dinit manpage 两处写法都出现：属性头写 securebits，`+=` 那条写
              * secure-bits。同一份文档两种拼法，认它就完了。 */
             if (secbits_parse(v, &s->secbits, plus, err, errlen) < 0) return -EINVAL;
-        } else if (!strcmp(k, "log-type")) {
-            if (log_type_set(s, v, fname, lineno, err, errlen) < 0) return -EINVAL;
-
-        } else if (!strcmp(k, "log-buffer-size")) {
-            if (log_buffer_size_set(s, v, fname, lineno, err, errlen) < 0)
-                return -EINVAL;
-
-        } else if (!strcmp(k, "consumer-of")) {
-            /* 消费另一个服务的输出（它必须是 log-type = pipe）。
-             * 名字长度上限和别的名字字段一致。 */
-            if (!*v || strlen(v) >= sizeof cfg->consstr[idx]) {
-                perr(err, errlen, fname, lineno, "consumer-of 的服务名太长或为空");
-                return -EINVAL;
-            }
-            memcpy(cfg->consstr[idx], v, strlen(v) + 1);
-            s->consumer_of = cfg->consstr[idx];
-
-        } else if (!strcmp(k, "logfile")) {
-            if (strlen(v) >= sizeof cfg->logfile[idx]) {
-                perr(err, errlen, fname, lineno, "logfile 路径太长");
-                return -EINVAL;
-            }
-            memcpy(cfg->logfile[idx], v, strlen(v) + 1);
-            s->log_file = cfg->logfile[idx];
-
-        } else if (!strcmp(k, "logfile-permissions")) {
-            char *e5 = NULL;
-            const unsigned long m = strtoul(v, &e5, 8);
-            if (!e5 || *e5 != '\0' || m > 07777UL) {
-                perr(err, errlen, fname, lineno,
-                     "logfile-permissions 要八进制权限（如 0640），得到 '%s'", v);
-                return -EINVAL;
-            }
-            s->log_mode = (unsigned)m;
-
-        } else if (!strcmp(k, "logfile-uid") || !strcmp(k, "logfile-gid")) {
-            const int is_uid = (k[9] == 'u');
-            uid_t u = (uid_t)-1;
-            gid_t g = (gid_t)-1;
-            if (svc_lookup_id(v, is_uid, &u, &g) < 0) {
-                perr(err, errlen, fname, lineno,
-                     "%s 找不到 '%s'（查 /etc/passwd、/etc/group，或写数字）", k, v);
-                return -EINVAL;
-            }
-            if (is_uid) s->log_uid = u;
-            else        s->log_gid = g;
-
         } else if (!strcmp(k, "run-in-cgroup")) {
             /* 共享笼子的名字，只允许 cgroup 名字符。
              * 带 '/' 就是路径了 —— 那等于让配置决定写到哪个层级，
@@ -1010,7 +981,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
                 (void)snprintf(s->ready_env, sizeof s->ready_env, "%s", nm);
             } else {
                 perr(err, errlen, fname, lineno,
-                     "ready-notification 只接受 pipefd:N | pipevar:NAME，得到 '%s'", v);
+                     "ready-notification 只接受 pipefd:N | pipevar:NAME，得到 '%.64s'", v);
                 return -EINVAL;
             }
 
