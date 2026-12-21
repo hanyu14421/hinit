@@ -539,10 +539,11 @@ int prim_reap(pid_t *out_pid, int *out_status)
 
     if (p > 0)  { *out_pid = p; *out_status = st; return 0; }
     if (p == 0) return 1;          /* 还有子进程活着，只是没死 */
-    /* ECHILD 和"暂时没有"不是一件事：前者是"从此不会再有"，后者是"这一轮没有"。
-     * PID 1 里这个差别是判据 —— 关机时它决定"还要不要等"（init.c 的
-     * reap_until_quiet 靠它提前返回），排查"为什么还有进程没死"时
-     * 混成一个值就少一条线索。 */
+    /* ECHILD 和"暂时没有"不是一件事：前者是"现在没有子进程"，后者是"这一轮
+     * 没有死掉的"。前者**不保证**以后也不会再有子进程 —— 之后再 fork 一样会出现，
+     * 所以调用方不能把它当"永远"。
+     * PID 1 里这个差别是判据：关机清理那条路（init.c 的 reap_until_quiet）靠它
+     * 提前返回，排查"为什么还有进程没死"时混成一个值就少一条线索。 */
     if (errno == ECHILD) return 2;
     return -errno;
 }

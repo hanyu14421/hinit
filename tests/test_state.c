@@ -27,7 +27,7 @@ static int fails = 0, checks = 0;
     }                                                                         \
 } while (0)
 
-/* 全表：20 条边逐条 + 几条最该被拒的 */
+/* 全表逐条 + 几条最该被拒的（边数从 state_edge_count() 取，不写死） */
 static void test_edges(void)
 {
     /* ---- 启动 ---- */
@@ -172,7 +172,7 @@ static void test_semantics(void)
     }
 }
 
-/* 穷举 5 × 14 = 70 个组合。这份期望表是手写的第二表达 ——
+/* 穷举 S__COUNT × W__COUNT 个组合（不写死数字：加了状态或理由，这里不该过期）。这份期望表是手写的第二表达 ——
  * test_edges() 测的是"人记得的边"，这里测的是"剩下的组合必须全部被拒"。
  * 表里加了边而测试忘了加，穷举会在这里期望 S_SAME 却拿到别的落点。 */
 static void test_exhaustive(void)

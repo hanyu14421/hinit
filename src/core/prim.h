@@ -137,7 +137,9 @@ WUR int prim_spawn_at(char *const argv[], char *const envp[], const char *join_f
 /* waitpid(-1, WNOHANG)。
  *   0 = 收到一个（填 out）
  *   1 = 暂时没有：还有子进程，只是都还活着
- *   2 = 一个子进程都没有了（ECHILD）—— "从此不会再有"，与 1 是两件事
+ *   2 = 当前一个子进程都没有（ECHILD）。只说明"现在没有"，不保证"以后
+ *       也没有" —— 之后再 fork 仍会出现。与 1（还有子进程，只是都活着）
+ *       不是一件事：1 是"这一轮没死"，2 是"现在没得等"。
  *   负 = 出错 */
 
 WUR int prim_reap(pid_t *out_pid, int *out_status);

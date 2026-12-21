@@ -162,6 +162,11 @@ test_caps = executable('test_caps',
   include_directories: inc)
 test('caps', test_caps, suite: 'unit')
 
+test_reap = executable('test_reap',
+  'tests/test_reap.c', 'src/core/prim.c', 'src/core/capiab.c', 'src/core/parse.c',
+  include_directories: inc)
+test('reap', test_reap, suite: 'unit')
+
 test('state', test_state, suite: 'unit')
 
 test_sched = executable('test_sched',
