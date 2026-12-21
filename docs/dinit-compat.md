@@ -529,7 +529,15 @@ gcc 16.2.1 和 chimera 的 clang 23.1.7 都是这样。
 1. **显式指定就不探测。** `std` 不是 `auto` 时直接把 `-std=...` 加进编译参数，
    不调 `has_argument`。编译器不认就在每个文件上明确报
    `unrecognized command-line option` —— 难看，但它说的是真话。
-2. **setup 之前先探针。** 钉了 c2y 而编译器不认，不加探针的话第一屏输出是几十条
+2. **八进制字面量这一条警告单独关掉。** 钉上 c2y 之后第一批红的是 8 处
+   `0755` / `0644` / `0600`：`-Wdeprecated-octal-literals`。C2y 的替代写法是
+   `0o755`，而那是 C23 才有的 —— 这份代码**要 C17 可编**，八进制在这里是唯一
+   可行的写法，所以这条警告没有对应的修法。只关这一条（`-Wno-` 而已），
+   其它 c2y 新增的告警照旧 `-Werror`；钉 c2y 的价值就在那部分。
+   探测用正向的 `-Wdeprecated-octal-literals`：clang 对未知的 `-Wno-foo` 会给
+   "unknown warning option"，在 `-Werror` 下直接变成错误。
+
+3. **setup 之前先探针。** 钉了 c2y 而编译器不认，不加探针的话第一屏输出是几十条
    "源码里每行都错"，看起来像代码坏了。探针用
    `printf "int main(void){return 0;}\n" > /tmp/p.c` 编一次，失败时打
    `::error::` 并附编译器原话（`head -3 /tmp/p.err`）。

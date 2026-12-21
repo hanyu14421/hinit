@@ -58,6 +58,16 @@ foreach w : ['-Wshadow', '-Wstrict-prototypes', '-Wmissing-prototypes']
   endif
 endforeach
 
+# C2y 把 0755 这种八进制字面量标成 deprecated，替代写法 0o755 是 C23 才有的。
+# 这个代码要 C17 可编 —— 八进制在这里是唯一可行的写法，没有对应的修法。
+# 所以只关这一条；其它 c2y 新增的警告照旧 -Werror（钉 c2y 的价值就在那部分）。
+#
+# 用正向探测而不是直接写 -Wno-：clang 对未知的 -Wno-foo 会给
+# "unknown warning option"，在 -Werror 下直接变成错误。
+if cc.has_argument('-Wdeprecated-octal-literals')
+  add_project_arguments('-Wno-deprecated-octal-literals', language: 'c')
+endif
+
 inc = include_directories('src')
 
 core_src = files(
