@@ -5,6 +5,6 @@ option('static_binary',
 
 option('std',
   type: 'combo',
-  choices: ['auto', 'c23', 'c2x', 'c17'],
+  choices: ['auto', 'c2y', 'c23', 'c2x', 'c17'],
   value: 'auto',
   description: 'C 标准；auto = 按编译器支持从新到旧挑')

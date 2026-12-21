@@ -12,22 +12,30 @@ cc = meson.get_compiler('c')
 
 # C 标准：从新到旧试，编译器认哪个就用哪个。
 #
-# 各家用词不一致：gcc 11 只认 -std=c2x，gcc 13+ 和 clang 16+ 认 -std=c23。
-# 写死任何一个都会在另一半上炸，所以问编译器而不是猜。用 -Dstd=c17 可以强制
-# 回到低标准验兼容性。
+# 各家用词不一致：gcc 11 只认 -std=c2x，gcc 13+ 和 clang 16+ 认 -std=c23，
+# gcc 15+ / clang 20+ 才认 -std=c2y。写死任何一个都会在另一半上炸，所以问
+# 编译器而不是猜。用 -Dstd=c17 可以强制回到低标准验兼容性。
+#
+# 探测链从新到旧，意味着**滚动发行版会自动用上 c2y** —— 那些发行版的编译器
+# 本来就更严，用它们编旧标准等于把最锋利的那把刀收起来。本地 gcc 11 走到
+# c2x 就停，CI 的 arch / chimera 走 c2y，两边各自编到自己的上限。
 _std_opt = get_option('std')
-_std_cands = (_std_opt == 'auto') \
-  ? ['-std=c23', '-std=c2x', '-std=c17'] \
-  : ['-std=' + _std_opt]
 
+# 显式指定就不探测：要求 c2y 就是 c2y，编译器不认就在编译期报错。
+# 探测链在这里是有害的 —— has_argument 失败是静默的（meson 只打 YES 不打印
+# 失败的那条），于是"要求 c2y"变成"悄悄退回 c23"，而日志里看起来一切正常。
 _c_std_arg = ''
-foreach _cand : _std_cands
-  if _c_std_arg == '' and cc.has_argument(_cand)
-    _c_std_arg = _cand
+if _std_opt != 'auto'
+  _c_std_arg = '-std=' + _std_opt
+else
+  foreach _cand : ['-std=c2y', '-std=c23', '-std=c2x', '-std=c17']
+    if _c_std_arg == '' and cc.has_argument(_cand)
+      _c_std_arg = _cand
+    endif
+  endforeach
+  if _c_std_arg == ''
+    error('编译器不支持 C17，无法构建')
   endif
-endforeach
-if _c_std_arg == ''
-  error('编译器不支持 C17，无法构建')
 endif
 add_project_arguments(_c_std_arg, language: 'c')
 message('C 标准: ' + _c_std_arg)

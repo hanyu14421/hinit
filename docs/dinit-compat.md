@@ -507,6 +507,33 @@ exec 之后的那个进程读 `/proc/self/status` 报回来。同时跑一个不
 `unshare -Ur` 造一个 user namespace 就能跑（ns 内的 euid 是 0、CapEff 全开，
 `PR_CAPBSET_DROP` 也允许），CI 里用 sudo。
 
+## C 标准：滚动发行版钉 c2y，其余按编译器上限探测
+
+`-Dstd=auto` 的探测链从 `-std=c2y` 往下试。但 **meson 的 `has_argument` 失败是
+静默的**：日志里只有成功那条 `supports arguments -std=c23: YES`，而"c2y 被判不支持"
+那一行根本不出现。结果就是日志看着一切正常，实际编的是 c23 —— 上一轮 arch 的
+gcc 16.2.1 和 chimera 的 clang 23.1.7 都是这样。
+
+现在的分工：
+
+| 场景 | 标准 |
+|---|---|
+| 本地 / ubuntu / debian / alpine（`-Dstd=auto`） | 从 c2y 往下探测，编到编译器上限 |
+| distro-ci 的 `arch` 与 `chimera`（`-Dstd=c2y`） | **钉死 c2y**，探针不过就红 |
+
+钉死是有意的：滚动发行版带的是最新编译器，标准越严越早暴露问题，而那正是
+它们存在的价值。探测链在这里反而有害 —— 它会把"要求 c2y"悄悄变成"实际 c23"。
+
+两条配套规则：
+
+1. **显式指定就不探测。** `std` 不是 `auto` 时直接把 `-std=...` 加进编译参数，
+   不调 `has_argument`。编译器不认就在每个文件上明确报
+   `unrecognized command-line option` —— 难看，但它说的是真话。
+2. **setup 之前先探针。** 钉了 c2y 而编译器不认，不加探针的话第一屏输出是几十条
+   "源码里每行都错"，看起来像代码坏了。探针用
+   `printf "int main(void){return 0;}\n" > /tmp/p.c` 编一次，失败时打
+   `::error::` 并附编译器原话（`head -3 /tmp/p.err`）。
+
 ## 时间口径已定
 
 裸数字是**秒**（dinit 口径），`ms` 后缀写毫秒，`s` / `m` 后缀可选，认小数。

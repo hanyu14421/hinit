@@ -74,17 +74,27 @@ jobs:
             command -v clang
             clang --version | head -1
 
+            # 这个镜像只有一个编译器，而且是滚动的（clang 23）。就按 c2y 编：
+            # 更严的标准更早暴露问题。做不到就明确失败，不静默退回 c23 ——
+            # meson 的探测链失败时是不出声的（只打 YES 不打印失败那条），
+            # 静默降级会让"我们用 c2y 编过"变成一句空话。
+            printf "int main(void){return 0;}\n" > /tmp/p.c
+            if ! clang -std=c2y -c /tmp/p.c -o /tmp/p.o 2>/tmp/p.err; then
+              echo "::error::clang 不认 -std=c2y"; head -3 /tmp/p.err; exit 1
+            fi
+            echo "clang: -std=c2y ok"
+
             for bt in debug release; do
               dir="bdir/$bt"
               echo "::group::clang / $bt"
-              CC=clang meson setup "$dir" --buildtype=$bt -Db_lto=true -Dwerror=true
+              CC=clang meson setup "$dir" --buildtype=$bt -Db_lto=true -Dwerror=true -Dstd=c2y
               CC=clang meson compile -C "$dir" -j2
               meson test -C "$dir" --print-errorlogs --num-processes 2
               echo "::endgroup::"
             done
 
             echo "::group::static link on musl"
-            CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true
+            CC=clang meson setup bdir/static --buildtype=release -Dstatic_binary=true -Dwerror=true -Dstd=c2y
             # meson 用 cc.links('-static') 决定 hinit-static 这个 target 存不存在。
             # 它不存在的时候，直接 compile 只会得到一句 "target not found"，
             # 看不出是"目标名写错"还是"这个发行版没有静态 libc"。
@@ -256,17 +266,30 @@ jobs:
               fi
 
               if [ "$bt" = release ]; then
-                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true $extra
+                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true $extra $std_extra
               else
-                meson setup "$dir" --buildtype=debug -Dwerror=true $extra
+                meson setup "$dir" --buildtype=debug -Dwerror=true $extra $std_extra
               fi
               meson compile -C "$dir" -j2
               meson test -C "$dir" --print-errorlogs --num-processes 2
               echo "::endgroup::"
             }
 
-            # 标准由 meson 自动探测（-Dstd=auto），这里不钉死 ——
-            # 发行版自带的编译器支持到哪，就该编到哪。
+            # 标准：滚动发行版钉 c2y（更严，更早暴露问题），其余交给 meson 探测。
+            # 探针必须在 setup 之前：钉了 c2y 而编译器不认，会在每个源文件上报
+            # "unrecognized command-line option"，看起来像代码坏了。
+            std_extra=""
+            if [ "$DISTRO" = arch ]; then
+              printf "int main(void){return 0;}\n" > /tmp/p.c
+              for cc_try in gcc clang; do
+                if ! "$cc_try" -std=c2y -c /tmp/p.c -o /tmp/p.o 2>/tmp/p.err; then
+                  echo "::error::$cc_try 不认 -std=c2y"; head -3 /tmp/p.err; exit 1
+                fi
+              done
+              echo "arch: gcc 与 clang 都认 -std=c2y"
+              std_extra="-Dstd=c2y"
+            fi
+
             run_one gcc debug
             run_one gcc release
             run_one clang debug
@@ -407,14 +430,24 @@ jobs:
                 command -v llvm-ar >/dev/null 2>&1 && export AR=llvm-ar RANLIB=llvm-ranlib
               fi
               if [ "$bt" = release ]; then
-                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true
+                meson setup "$dir" --buildtype=release -Db_lto=true -Dwerror=true -Dstd=c2y
               else
-                meson setup "$dir" --buildtype=debug -Dwerror=true
+                meson setup "$dir" --buildtype=debug -Dwerror=true -Dstd=c2y
               fi
               meson compile -C "$dir" -j2
               meson test -C "$dir" --print-errorlogs --num-processes 2
               echo "::endgroup::"
             }
+
+            # 和 x86_64 那条一样：arch 是滚动的，就按 c2y 编。
+            printf "int main(void){return 0;}\n" > /tmp/p.c
+            for cc_try in gcc clang; do
+              if ! "$cc_try" -std=c2y -c /tmp/p.c -o /tmp/p.o 2>/tmp/p.err; then
+                echo "::error::$cc_try 不认 -std=c2y"; head -3 /tmp/p.err; exit 1
+              fi
+            done
+            echo "arch aarch64: gcc 与 clang 都认 -std=c2y"
+
             run_one gcc debug
             run_one gcc release
             run_one clang debug
