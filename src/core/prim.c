@@ -256,6 +256,10 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
      * 等于白设。LISTEN_PID 只能等 fork 之后才知道，所以留一格占位、
      * 由子进程原地改写（缓冲在同一份 COW 页里）。 */
     char **ep = (char **)envp;
+    /* 这份环境是不是我们分配的。比"ep 和 envp 的指针值是否相等"直白，
+     * 也省掉 char** ↔ void* 的多级转换 —— 那几处在 clang-tidy 里报的
+     * 正是"你其实想比较的是所有权，不是地址"。 */
+    int ep_owned = 0;
     char lpid[32];
     char lname[96];
     char rname[64];
@@ -268,6 +272,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
             if (op[0] >= 0) { close(op[0]); close(op[1]); }
             return -ENOMEM;
         }
+        ep_owned = 1;
         for (size_t i = 0; i < n; i++) ep[i] = envp[i];
         if (o->listen_fd >= 0) {
             ep[n]     = (char *)"LISTEN_FDS=1";
@@ -291,7 +296,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         int e = errno;
         close(pfd[0]); close(pfd[1]);
         if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        free((void *)ep == (const void *)envp ? NULL : ep);
+        if (ep_owned) free(ep);
         return -e;
     }
 
@@ -470,7 +475,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     }
 
     /* 父进程：等握手。成功则读到 EOF（管道被 exec 关掉），失败则读到 errno。 */
-    free(ep == (char **)envp ? NULL : ep);
+    if (ep_owned) free(ep);
     close(pfd[1]);
     /* 就绪管道的写端父进程也不能留：留一份，服务死了读端照样等不到 EOF，
      * 于是"服务已经没了"看起来像"它还在准备"。 */
