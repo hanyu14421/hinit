@@ -11,7 +11,8 @@ musl 没有 glibc 那种可插拔的 NSS 调度框架，但它**不是**"什么�
 - `getpwnam` / `getgrnam` 的前端后端是固定的文件读取，不看 `nsswitch.conf`；
 - `getspnam` / `getspnam_r` / `getspent` 这一族**是有的**（`src/passwd/getspnam_r.c`
   读 `/etc/shadow`，还支持 Openwall TCB 的 `/etc/tcb/<user>/shadow`）。缺的不是
-  "shadow 的支持"，是"这些符号背后能换后端"；
+  "shadow 的支持"，是"这些符号背后能换后端"。真机 `nm` 只确认了前两个
+  （`T getspnam`、`T getspnam_r`，见文末实测），`getspent` 没有单独验；
 - **`/etc/passwd`、`/etc/group` 查不到时，会按 nscd 协议去问
   `/var/run/nscd/socket`**（`src/passwd/nscd_query.c`）。这条钩子被
   `getpw_a.c`、`getgr_a.c`、`getgrouplist.c` 用着；协议只有按名/按 id 查和
@@ -154,8 +155,45 @@ getpwnam_r(root):   e=0 r=ok uid=0 gid=0
 3. `_r` 的 `ERANGE` 语义正确（小 buffer 返回 `-ERANGE` 且不写半截）。
 
 它明确不读 `nsswitch.conf`、不接 LDAP / sssd / winbind —— 定位是「跨 libc
-行为一致的 files 后端」，不是 NSS 兼容层。musl 侧**未验证**：本机没有 musl
-工具链，而它的 `make check` 只跑本机 cc，这恰好是它存在的理由。
+行为一致的 files 后端」，不是 NSS 兼容层。
+
+### 真机：musl aarch64 上的插入实测
+
+它的 `make check` 证明不了 musl 上能插入 —— `test-nss` 把 `nss-interpose.c`
+编进**同一个二进制**，那是编译期选符号，不是 `LD_PRELOAD`。这一步单独验
+（2026-12-21，Alpine 3.23 Base，aarch64，musl 1.2.6，Droidspaces 容器）：
+
+```
+$ /tmp/p                       # 不 preload
+fakeuser -> NULL
+root     -> root
+$ LD_PRELOAD=$PWD/build/libsd-nss-intercept.so /tmp/p
+fakeuser -> fakeuser
+root     -> NULL
+```
+
+判据在 `root` 那行：假 root 里只有 `fakeuser`，没有 `root`。它变成 `NULL`
+说明请求真的走了假 root。只看 `fakeuser` 不够 —— 「没插入、回落 libc」和
+「插入了、daemon 没起」在这个名字上结果一样，都是 `NULL`。
+
+同一台机器上顺带把三件事定死：
+
+```
+$ nm -D /lib/ld-musl-*.so.1 | grep -E ' (T|W) (getspnam|getgrouplist|initgroups|getpwnam)$'
+0x467fc T getgrouplist
+0x47078 T getpwnam
+0x4727c T getspnam
+0x47598 T getspnam_r
+0x3c534 T initgroups
+```
+
+1. musl **有** `getspnam` / `getspnam_r`（`T`，不是弱符号也不是桩）。所以
+   「musl 不碰 shadow」这类说法是错的，缺的是 `<shadow.h>` 和 `struct spwd`；
+2. **只覆盖 `getpwnam_r` 时 `getpwnam` 完全不生效**（输出与不 preload 逐字
+   相同）。musl 的 `getpwnam` 是内部直调，不走 PLT —— 和 glibc 一样。所以
+   要写 shim 就得覆盖全部公开入口，收窄不了；
+3. `strings` 里有 `/var/run/nscd/socket` —— nscd 钩子在这份 musl 里是编进去
+   的，hinit 现在走的正是它。
 
 顺带核实掉一条流传的说法：「daemon 用 glibc 编译，就能直接复用
 `libnss_ldap` / `libnss_sss`」。不成立。glibc 的外部模块导出的是私有 ABI：
