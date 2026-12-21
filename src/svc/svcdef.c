@@ -706,11 +706,21 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
              * 不做 $VAR 展开、不做引号 —— 环境文件不是脚本。
              * 路径相对 conf 所在目录，和 @include 一致。 */
             char path[CFG_MAX_ARG_LEN * 2];
-            if (v[0] == '/')
-                snprintf(path, sizeof path, "%s", v);
-            else if (dir)
-                snprintf(path, sizeof path, "%s/%s", dir, v);
-            else {
+            const size_t evl = strlen(v);
+            const size_t edl = dir ? strlen(dir) : 0;
+            /* 手工拼而不是 snprintf("%s/%s")：拼起来超长要报错，静默截断会
+             * 让我们去读一个"看起来存在"的错路径，报出来的错还指向别处。 */
+            if (evl >= sizeof path || evl + 1 + edl >= sizeof path) {
+                perr(err, errlen, fname, lineno, "env-file 路径太长（上限 %zu 字节）",
+                     sizeof path - 1);
+                return -EINVAL;
+            }
+            if (v[0] == '/') memcpy(path, v, evl + 1);
+            else if (dir) {
+                memcpy(path, dir, edl);
+                path[edl] = '/';
+                memcpy(path + edl + 1, v, evl + 1);
+            } else {
                 perr(err, errlen, fname, lineno, "env-file 需要绝对路径或目录上下文");
                 return -EINVAL;
             }
