@@ -157,11 +157,16 @@ getpwnam_r(root):   e=0 r=ok uid=0 gid=0
 它明确不读 `nsswitch.conf`、不接 LDAP / sssd / winbind —— 定位是「跨 libc
 行为一致的 files 后端」，不是 NSS 兼容层。
 
-### 真机：musl aarch64 上的插入实测
+### 真机：两个发行版的 musl 上的插入实测
 
 它的 `make check` 证明不了 musl 上能插入 —— `test-nss` 把 `nss-interpose.c`
-编进**同一个二进制**，那是编译期选符号，不是 `LD_PRELOAD`。这一步单独验
-（2026-12-21，Alpine 3.23 Base，aarch64，musl 1.2.6，Droidspaces 容器）：
+编进**同一个二进制**，那是编译期选符号，不是 `LD_PRELOAD`。这一步单独验，
+在**两家独立编的 musl** 上各做一遍（都是 2026-12-21）：
+
+- Alpine 3.23 Base，aarch64，musl 1.2.6，Droidspaces unprivileged 容器；
+- Chimera Linux，x86_64，upstream musl + clang，同一套 Droidspaces 特权容器。
+
+两边结果逐字相同：
 
 ```
 $ /tmp/p                       # 不 preload
@@ -176,15 +181,17 @@ root     -> NULL
 说明请求真的走了假 root。只看 `fakeuser` 不够 —— 「没插入、回落 libc」和
 「插入了、daemon 没起」在这个名字上结果一样，都是 `NULL`。
 
-同一台机器上顺带把三件事定死：
+顺带把三件事定死（符号地址分别取自 Alpine/aarch64 与 Chimera/x86_64，
+是两份不同的 libc）：
 
 ```
 $ nm -D /lib/ld-musl-*.so.1 | grep -E ' (T|W) (getspnam|getgrouplist|initgroups|getpwnam)$'
-0x467fc T getgrouplist
-0x47078 T getpwnam
-0x4727c T getspnam
-0x47598 T getspnam_r
-0x3c534 T initgroups
+   Alpine (aarch64)          Chimera (x86_64)
+0x467fc T getgrouplist    0x8cbe0 T getgrouplist
+0x47078 T getpwnam        0x8d548 T getpwnam
+0x4727c T getspnam        0x8d7b4 T getspnam
+0x47598 T getspnam_r      0x8d8d8 T getspnam_r
+0x3c534 T initgroups      0x7cf10 T initgroups
 ```
 
 1. musl **有** `getspnam` / `getspnam_r`（`T`，不是弱符号也不是桩）。所以
@@ -192,8 +199,14 @@ $ nm -D /lib/ld-musl-*.so.1 | grep -E ' (T|W) (getspnam|getgrouplist|initgroups|
 2. **只覆盖 `getpwnam_r` 时 `getpwnam` 完全不生效**（输出与不 preload 逐字
    相同）。musl 的 `getpwnam` 是内部直调，不走 PLT —— 和 glibc 一样。所以
    要写 shim 就得覆盖全部公开入口，收窄不了；
-3. `strings` 里有 `/var/run/nscd/socket` —— nscd 钩子在这份 musl 里是编进去
-   的，hinit 现在走的正是它。
+3. `strings` 里有 `/var/run/nscd/socket` —— **两家都编进去了**。这一条比
+   前两条要紧：Alpine 的 musl 常带发行版补丁，Chimera 用的是 upstream musl
+   自己编，两份互不相干的 libc 都留着这个字符串，说明 nscd 钩子是 musl 的
+   常态而不是某个发行版的特供。hinit 走 `file+nscd` 因此不是赌一家。
+
+Chimera 那边还有个附带结果：`make` 的命令行里 `-std=c23` 原样保留、没有
+退成 `-std=c2x`，说明它的 clang 认 C23；`-Wall -Wextra` 同样零警告。这和
+我们 CI 里 chimera job 用的正是 musl + clang 对得上。
 
 顺带核实掉一条流传的说法：「daemon 用 glibc 编译，就能直接复用
 `libnss_ldap` / `libnss_sss`」。不成立。glibc 的外部模块导出的是私有 ABI：
