@@ -157,6 +157,10 @@ getpwnam_r(root):   e=0 r=ok uid=0 gid=0
 它明确不读 `nsswitch.conf`、不接 LDAP / sssd / winbind —— 定位是「跨 libc
 行为一致的 files 后端」，不是 NSS 兼容层。
 
+这个包**只有 native 面**（符号插入 + daemon），没有 nscd 协议。它的演化体
+`sdkit`（86381 行，`libsystemd` / `libsd-bus` 的独立重实现）补齐了这一面，
+所以最终选定的是 `sdkit` 的 `sd-nssd`，见下一节。
+
 ### 真机：两个发行版的 musl 上的插入实测
 
 它的 `make check` 证明不了 musl 上能插入 —— `test-nss` 把 `nss-interpose.c`
@@ -224,11 +228,89 @@ $ nm -D --defined-only …/libnss_hesiod.so.2 | grep -c ' T getpwnam$'
 （`gid_t **, long *, long *, gid_t, long *`）也得照抄。也就是说，省掉的是
 「LDAP 客户端」，不是「NSS 调度」。
 
-## 如果以后真要完整 NSS 语义
+## 选定的实现：sdkit 的 `sd-nssd`
 
-不该往 hinit 里塞。两个方向：
+上面两条原则不变，具体落到一个现成服务端上：
 
 1. **配置不依赖名字**。`run-as` 收数字 uid，数字不查库。
-2. **要一个能在 musl 上查 LDAP 的 `getpwnam`**，那是给普通程序用的东西，
-   应该做成独立的 nscd 协议服务端（或者独立的库 / daemon），而不是编进
-   PID 1。hinit 要做的只是"别绕开这条钩子"，现在已经不绕了。
+2. **要一个能在 musl 上查外部用户的 `getpwnam`**，做成独立的 nscd 协议
+   服务端。用 `sdkit` 的 `sd-nssd`。
+
+`sdkit` 是 `libsystemd` / `libsd-bus` 的独立重实现（LGPL-2.1-or-later），
+它的 nss 部分是同一个 daemon 的两个面：
+
+| 面 | 入口 | 覆盖 |
+|---|---|---|
+| native | `libsd-nss-intercept.so`（`LD_PRELOAD`） | 26 个 libc 符号，含枚举与 shadow |
+| nscd | `--nscd-socket PATH` | `getpwnam`/`getpwuid`/`getgrnam`/`getgrgid`/`getgrouplist` |
+
+**hinit 只用 nscd 面**，理由是它不要求预加载、静态二进制也能命中，正是
+`file+nscd` 需要的形状。native 面要 `LD_PRELOAD`，而 init 不该靠这个。
+
+### 部署
+
+`sd-nssd` 会自己建 socket 目录，不需要预先 `mkdir`：
+
+```ini
+# /etc/hinit/services/sd-nssd
+type = process
+command = /usr/sbin/sd-nssd --socket=/run/sd-nss.sock \
+          --nscd-socket=/var/run/nscd/socket --foreground
+restart = true
+```
+
+`--nscd-socket` 是**必须显式给**的（不给就不开这一面）。hinit 侧不需要任何
+配置：musl 构建的后端本来就是 `file+nscd`。
+
+启动顺序有两条约束：
+
+- **hinit 自己不能依赖 nscd**。PID 1 在解析 `run-as` 时如果等一个还没起来的
+  daemon，就是启动死锁。`lookup_user` 先读文件的顺序就是为了这个。
+- **被管服务要等 `sd-nssd`**。`run-as` 写了本地没有的用户名时，那个服务得
+  `depends-on = sd-nssd`，否则它会在 nssd 起来之前拿到 `-ENOENT`。
+
+### 没装也不会坏
+
+socket 不存在时，musl 的 nscd 客户端把它当"未找到"、保持 errno、不挂死
+（不是 `dlopen`，静态链接也带这段代码）。所以不装 `sd-nssd` 只是查不到外部
+用户，不会让 init 或服务启动卡住。
+
+### 实测
+
+真 musl 1.2.5（Alpine v3.20 的 `musl-1.2.5-r4` 解开当根，`unshare -Urm` 里
+`chroot` 进去，`mount --bind` 把 socket 挂进根），chroot 的 `/etc/passwd`
+**只放 `root`、不放 `fakeuser`/`alice`**，所以查得到就只能是走了 nscd：
+
+```
+无 socket   id root      uid=0(root) gid=0(root) groups=0(root)
+无 socket   id fakeuser  id: unknown user fakeuser
+有 socket   id fakeuser  uid=7101(fakeuser) gid=7101(fakegroup) groups=7101(fakegroup)
+有 socket   id alice     uid=7102(alice) gid=7102(alice) groups=7102(alice),7101(fakegroup)
+```
+
+最后一行里 `7101(fakegroup)` 是因为 `alice` 是 `fakegroup` 的成员，说明
+`getgr_a` 的长度表 + 字符串块解析对，`getgrouplist` 这一面也通。
+
+协议是逐字节吻合的：12 字节请求（三个 host-order int32 + **带终止符**的
+key）、passwd 9 字应答 + 5 个字符串、group 6 字 + 长度表 + 字符串块、
+getgrouplist 3 字 + gids。**应答前面没有额外头**——musl 无条件读固定 36 字节，
+第一个字就是 version。它的 `tests/test-nscd.c`（637 行）照 musl 1.2.5 逐字节
+转写，与实机一致。
+
+Alpine v3.23 的 musl 也是 **1.2.5**（仅打包修订号不同），所以上面这组结果
+对当前两个主流 musl 发行版同时成立。
+
+### 三条固有限制
+
+nscd 协议本身决定的，不是实现缺陷：
+
+1. **没有枚举原语**。`getpwent`/`getgrent` 走这个面只能看到本地文件。
+2. **不能覆盖 `/etc/passwd` 已有条目**。musl 只在文件未命中后才问 socket，
+   所以本地写了的账号永远本地说了算。
+3. **shadow 不过这个 socket**。musl 直接读 `/etc/shadow`，协议里也没有
+   shadow 请求类型。要 shadow 只能走 native 面。
+
+### 许可证
+
+`sd-nssd` 是运行时 `exec` 的独立进程，hinit 不链接它、不包含它的代码，
+LGPL-2.1-or-later 不波及 hinit 本体。
