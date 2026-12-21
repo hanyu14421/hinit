@@ -1,7 +1,8 @@
 # 身份解析：hinit 用不用 NSS，用哪一条
 
 一句话：**hinit 先读本地文件，查不到才问 libc。** 在 glibc 上那条回落是 NSS，
-在 musl 上是它内建的 nscd 协议客户端。静态 glibc 没有这条路。
+在 musl 上是它内建的 nscd 协议客户端。只有静态 glibc 没有这条回落 ——
+不是调不了，是它的外部后端要 `dlopen`，而 `initramfs` 里没有那些 `.so`。
 
 ## musl 到底有什么（按源码与实测）
 
@@ -41,7 +42,7 @@ musl 没有 glibc 那种可插拔的 NSS 调度框架，但它**不是**"什么�
 | glibc + 动态 | `file+nss` | `getpwnam_r` → NSS（`libnss_*.so.2`） |
 | musl + 动态 | `file+nscd` | `getpwnam_r` → 内建 nscd 客户端 |
 | musl + 静态 | `file+nscd` | 同上，nscd 客户端是普通代码不是 dlopen，静态也带 |
-| glibc + 静态 | `file` | **没有**。它的 NSS 要运行时 `dlopen libnss_files.so`，链接期就被 `-Wl,--fatal-warnings` 挡下来 |
+| glibc + 静态 | `file` | 边界在**外部后端**：ldap / sss / winbind 要运行时 `dlopen libnss_*.so.2`，initramfs 里没有。files 本身能跑（见下节实测） |
 
 附加组（`initgroups`）跟随同一条规则：glibc 动态与 musl（含静态）走 libc，
 只有静态 glibc 自己读 `/etc/group`（`prim.c` 的 `fill_groups_local`）。
@@ -101,6 +102,76 @@ lookup_uid_info(5000)  = +0  ldapuser home=/home/ldapuser shell=/bin/sh
 
 直接调 libc 时，`getgrouplist("ldapuser")` 返回 `5000 4242`——27 被
 `/etc/group` 里的同名 gid 去重掉，这是 musl `getgrouplist.c` 的合并逻辑。
+
+### 静态 glibc 硬要调 libc 会怎样
+
+上面说「glibc 静态 0 个定义」，那是**没有调用**，不是**调不了**。把同一个
+`lookup_user` 的调用编进静态二进制，本机（glibc 2.35）实测：
+
+```
+$ ls -l /lib/x86_64-linux-gnu/libnss_files.so.2
+-rw-r--r-- 1 root root 14352 ...     # 只剩一层壳
+$ nm -D --defined-only /lib/x86_64-linux-gnu/libnss_files.so.2
+0000000000000000 A GLIBC_PRIVATE     # 一个 _nss_files_* 都没有
+$ nm -D /lib/x86_64-linux-gnu/libc.so.6 | grep -c _nss_files_getpwnam_r
+1                                    # 在 libc 里
+$ nm sn_static | grep -c _nss_dns
+10                                   # 静态二进制里就带着
+```
+
+链接与运行：
+
+```
+$ gcc -static -O2 -o sn_static sn.c
+/usr/bin/ld: warning: Using 'getpwnam_r' in statically linked applications
+              requires at runtime the shared libraries from the glibc version used for linking
+$ ./sn_static
+getpwnam_r(nobody): e=0 r=ok uid=65534 gid=65534 shell=/usr/sbin/nologin
+getpwnam_r(root):   e=0 r=ok uid=0 gid=0
+```
+
+只有一个通用警告，没有链接错误，结果正确。（那次 `initgroups` 返回 `EPERM`
+是因为用非 root 跑，和 NSS 无关 —— 它已经走到 `setgroups` 了。）
+
+所以「静态 glibc 用不了 libc 的 `getpwnam_r`」是错的，「静态 glibc 的
+**外部**后端用不了」才对：glibc 2.34 起 files / dns / compat 都编进了 libc，
+而 ldap / sss / winbind 仍然是 `dlopen` 的模块。initramfs 里只有这一个二进制，
+所以那边一定断。hinit 不定义宏是选择：让 `run-as` 的结果只取决于那份
+`/etc/passwd`，不取决于运行期能不能 `dlopen`。
+
+顺带纠正：`-Wl,--fatal-warnings` 从来没有加进构建（`grep` 全仓只有注释里
+那一处），所以「链接期被挡下来」不成立；拦下它的是 target 不传 `nss_args`。
+
+## 一个外部实现参考，以及为什么「直接复用 libnss_ldap」不成立
+
+2026-12 收到一份独立实现（`sdkit-nss`，4754 行，C23，符号插入 + 可选 daemon）。
+在**本机 glibc 2.35 上**实测通过三件事：
+
+1. 26 个符号（passwd / group / shadow 全家 + `getgrouplist` / `initgroups`，
+   外加自创的 `getspuid*`）真的被插入 —— 一个不链接它的普通程序，
+   `LD_PRELOAD` 之后从 daemon 拿到了假 root 里的 `fakeuser/7101`；
+2. daemon 与 plan 的回落都工作：daemon 不在时结果与不 preload 完全一致；
+3. `_r` 的 `ERANGE` 语义正确（小 buffer 返回 `-ERANGE` 且不写半截）。
+
+它明确不读 `nsswitch.conf`、不接 LDAP / sssd / winbind —— 定位是「跨 libc
+行为一致的 files 后端」，不是 NSS 兼容层。musl 侧**未验证**：本机没有 musl
+工具链，而它的 `make check` 只跑本机 cc，这恰好是它存在的理由。
+
+顺带核实掉一条流传的说法：「daemon 用 glibc 编译，就能直接复用
+`libnss_ldap` / `libnss_sss`」。不成立。glibc 的外部模块导出的是私有 ABI：
+
+```
+$ nm -D --defined-only /lib/x86_64-linux-gnu/libnss_hesiod.so.2 | grep getpwnam
+0000000000003c60 T _nss_hesiod_getpwnam_r@@GLIBC_PRIVATE
+$ nm -D --defined-only …/libnss_hesiod.so.2 | grep -c ' T getpwnam$'
+0
+```
+
+没有公开的 `getpwnam` 可以调，版本还是 `GLIBC_PRIVATE`。想复用可以，但要自己
+写 dispatcher：`dlopen` + `dlsym` 到 `_nss_<x>_getpwnam_r`、按五参签名和
+`NSS_STATUS_*` 返回值做映射、`initgroups_dyn` 那组参数
+（`gid_t **, long *, long *, gid_t, long *`）也得照抄。也就是说，省掉的是
+「LDAP 客户端」，不是「NSS 调度」。
 
 ## 如果以后真要完整 NSS 语义
 

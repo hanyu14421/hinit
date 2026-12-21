@@ -20,9 +20,14 @@
  * 调用方拿到的是"errno 语义"，不是本项目的 -errno 约定，因为它只在
  * 子进程内部用，跨过 fork 之后没人关心约定）。 */
 #ifndef HINIT_USE_NSS_GROUPS
-/* 静态 glibc 专用：initgroups 要在运行时 dlopen libnss_files.so，链接期就被
- * 挡下来，initramfs 里也没有那个 .so。自己读 /etc/group 聚合附加组，
+/* 静态 glibc 专用：不调 libc 的 initgroups，自己读 /etc/group 聚合附加组，
  * 格式 name:passwd:gid:member1,member2。
+ *
+ * 不是调不了。glibc 2.34 起 files 后端已经编进 libc，静态链接调 initgroups
+ * 只有一个「requires at runtime the shared libraries」的通用警告，实测能跑
+ * （docs/identity.md 有命令与输出）。准确的边界是「外部后端」：ldap / sss
+ * 仍要运行时 dlopen libnss_*.so.2，initramfs 里没有那些 .so。所以这里读文件
+ * —— 附加组只取决于那份 /etc/group，不取决于运行期能否 dlopen。
  *
  * 其余构建（glibc 动态、musl 动态与静态）都走 libc 的 initgroups：
  * dinit 的 run-as 写名字时要求"按系统组数据库初始化附加组"，在 musl 上那份

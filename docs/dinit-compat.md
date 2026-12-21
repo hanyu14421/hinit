@@ -169,10 +169,16 @@ hinit 原来的做法"安全优先"（避免留在 root 的附加组里）没错
 里多存一份 `run_user`（用户名），空串 = 写的是数字或不写 —— 没有名字可查时
 不该去猜附加组。
 
-分流规则只有一条：**静态 glibc 用不了 libc 的 `initgroups`**（要运行时
-dlopen libnss_files.so，链接期 `-Wl,--fatal-warnings` 挡下来），它走
+分流规则：**只有静态 glibc 不定义 `HINIT_USE_NSS_GROUPS`**，它走
 `fill_groups_local()` 自己读 `/etc/group`；其余构建（glibc 动态、musl 动态与
-静态）都走 `initgroups`（`HINIT_USE_NSS_GROUPS`）。
+静态）都走 libc 的 `initgroups`。
+
+「静态 glibc 用不了」这个说法太满。glibc 2.34 起 files / dns 后端已经编进
+libc，静态链接调 `initgroups` 只有一个「requires at runtime the shared
+libraries」的通用警告，实测能跑（`docs/identity.md` 有命令与输出；早先这里
+写的「`-Wl,--fatal-warnings` 会挡下来」更是不成立，那个 flag 从来没有加进
+构建，拦下它的是「这个 target 不传 `nss_args`」）。真正的边界是外部后端：
+ldap / sss / winbind 仍要运行时 `dlopen` `libnss_*.so.2`，initramfs 里没有。
 
 musl 也走 libc 是为了和 dinit 语义对齐：dinit 的 `run-as` 写名字时要求"按
 系统组数据库初始化附加组"，musl 上编出来的 dinit 用的就是 musl 的

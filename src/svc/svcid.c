@@ -25,10 +25,11 @@
  *                   模拟「未找到」并保持 errno，不挂死也不阻塞。实测见
  *                   docs/identity.md。
  *
- *   静态 glibc 没有 libc 这条路：它的 NSS 要运行时 dlopen libnss_files.so，
- *   链接期就被 -Wl,--fatal-warnings 挡下来，initramfs 里也没有那些 .so。
- *   所以静态 glibc 只有文件一条路 —— 这不影响正确性，只影响「能不能看到
- *   目录服务里的用户」。
+ *   静态 glibc 不定义宏，所以只有文件一条路。不是调不了 —— glibc 2.34 起
+ *   files / dns 已编进 libc，静态调 getpwnam_r 实测能跑出正确结果
+ *   （docs/identity.md）。边界在外部后端：ldap / sss / winbind 仍要运行时
+ *   dlopen libnss_*.so.2，initramfs 里没有。这不影响正确性，只影响
+ *   「能不能看到目录服务里的用户」。
  *
  * 把本地查询放在前面是为了 PID 1：一个坏掉的 nscd / LDAP 服务端能让阻塞在
  * 查询上的进程停住，而 init 停住就是整机停住。这样只有配置里真写了本地没有
@@ -146,7 +147,7 @@ const char *svc_id_backend(void)
     return "file+nscd";   /* 先文件，未命中问 musl 内建的 nscd 客户端 */
 #endif
 #else
-    return "file";        /* 静态 glibc：只有文件这一条 */
+    return "file";        /* 静态 glibc：不定义宏，只有文件这一条 */
 #endif
 }
 

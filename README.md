@@ -299,7 +299,7 @@ exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1�
 |---|---|---|
 | glibc + 动态 | `file+nss` | NSS（`getpwnam_r` → `libnss_*.so.2`） |
 | musl（动态 / 静态） | `file+nscd` | musl 内建的 nscd 协议客户端（`/var/run/nscd/socket`） |
-| glibc + 静态 | `file` | 没有：它的 NSS 要运行时 `dlopen libnss_files.so` |
+| glibc + 静态 | `file` | 没有。边界在**外部后端**：ldap / sss 要运行时 `dlopen libnss_*.so.2`，initramfs 里没有；files 本身能跑（实测见 docs/identity.md） |
 
 先文件的理由是 PID 1 —— 本地命中的名字（`root`、`nobody`）不该为解析去碰一个
 可能挂住的 socket。只有配置里写了本地没有的用户名才走外部后端。

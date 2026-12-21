@@ -40,24 +40,23 @@ endif
 add_project_arguments(_c_std_arg, language: 'c')
 message('C 标准: ' + _c_std_arg)
 
-# run-as 的身份解析后端按构建形态分流：
-#   glibc + 动态 —— 走 NSS（能查 LDAP/sssd 用户），查不到再回落本地文件
-#   静态 / musl —— 只读 /etc/passwd、/etc/group
-# 静态 glibc 的 NSS 要运行时 dlopen 模块，initramfs 里没有，链接期还会警告，
-# 所以定义只挂在动态 target 上，不进 add_project_arguments。
+# run-as 的身份解析后端按构建形态分流，规则是「先本地文件，未命中问 libc」：
+#   动态（glibc）—— file+nss：NSS，能查 LDAP / sssd / winbind
+#   动态（musl）  —— file+nscd：musl 内建的 nscd 协议客户端
+#   静态（musl）  —— file+nscd：同一个客户端，普通代码不是 dlopen，静态就带
+#   静态（glibc） —— file：只有这一种没有 libc 回落
+# 第四行不是「用不了」。glibc 2.34 起 files / dns 已经编进 libc，静态链接调
+# getpwnam_r 只有一个「requires at runtime the shared libraries」的通用警告，
+# 实测能跑出正确结果（docs/identity.md 有命令与输出）。准确的说法是「静态
+# glibc 的外部后端用不了」：ldap / sss / winbind 仍要运行时 dlopen
+# libnss_*.so.2，initramfs 里没有。所以它只读文件 —— 行为只取决于那份
+# /etc/passwd，不取决于运行期能否 dlopen。
 have_glibc = cc.has_header_symbol('features.h', '__GLIBC__')
 message('libc: ' + (have_glibc ? 'glibc' : '非 glibc（musl 等）'))
-# 身份解析与附加组初始化走 libc（而不是只读文件）。规则只有一条：
-# 「静态 glibc 用不了，其余都能用」。
-#   glibc 动态 —— NSS，LDAP / sssd / winbind 的 libnss_*.so.2
-#   musl       —— 内建的 nscd 协议客户端（/var/run/nscd/socket）+ 文件读取。
-#                 它是普通代码不是 dlopen，静态链接也带；socket 不存在时 musl
-#                 自己模拟"未找到"并保持 errno，不挂死。实测见 docs/identity.md。
-#   静态 glibc —— 它的 NSS 要运行时 dlopen libnss_files.so，链接期就被
-#                 -Wl,--fatal-warnings 挡下来，所以只有文件一条路。
+# 宏挂在这里，由各 target 自己决定传不传，不进 add_project_arguments。
 #
-# 附加组为什么也跟着走 libc：dinit 的 run-as 写名字时要"按系统组数据库初始化
-# 附加组"（dinit-service.5），在 musl 上那份 dinit 用的就是 musl 的 initgroups
+# 附加组为什么也跟着走 libc：dinit 的 run-as 写名字时要「按系统组数据库初始化
+# 附加组」（dinit-service.5），在 musl 上那份 dinit 用的就是 musl 的 initgroups
 # —— 和配置语义对齐比省一次 socket 更重要。代价是：run-as 写名字时，一个卡住
 # 的 nscd / LDAP 服务端能阻塞 spawn。这是 dinit 也有的性质，写在 docs 里。
 nss_args = ['-DHINIT_USE_NSS=1', '-DHINIT_USE_NSS_GROUPS=1'] + \
