@@ -297,7 +297,7 @@ exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1�
 | 构建 | 后端 | 原因 |
 |---|---|---|
 | glibc + 动态 | NSS（`getpwnam_r`），查不到回落本地文件 | 装机后 LDAP / sssd / winbind 的用户真可能要 `run-as`；动态构建的运行期环境完整 |
-| 静态 / musl | 只读 `/etc/passwd`、`/etc/group` | 静态 glibc 的 NSS 靠运行时 `dlopen` 模块，initramfs 里没有那些 `.so`；musl 本来就没有 NSS |
+| 静态 / musl | 只读 `/etc/passwd`、`/etc/group` | 静态 glibc 的 NSS 靠运行时 `dlopen` 模块，initramfs 里没有那些 `.so`；musl 没有 NSS 调度，唯一的外部钩子是 nscd 协议（`/var/run/nscd/socket`，只在文件未命中时用） |
 
 两条路径的对外行为一致：数字 uid 直接接受、找不到就报错、只写用户时取主组。
 

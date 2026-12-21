@@ -5,18 +5,27 @@
 
 ## 事实
 
-musl 没有 glibc 那种 NSS 调度框架：
+musl 没有 glibc 那种可插拔的 NSS 调度框架：
 
-- `getpwnam` / `getgrnam` 固定读 `/etc/passwd`、`/etc/group`，不看 `nsswitch.conf`；
-- 没有 `getspnam` / `getspent` 这一族（shadow 完全不碰）；
-- `getaddrinfo` 固定读 `/etc/hosts` 和 `/etc/resolv.conf`，同样不看 `nsswitch.conf`；
+- `getpwnam` / `getgrnam` 的前端后端是固定的文件读取，不看 `nsswitch.conf`；
+- `getspnam` / `getspnam_r` / `getspent` 这一族**是有的**（读 `/etc/shadow`，
+  也支持 Openwall TCB 的 `/etc/tcb/<user>/shadow` 布局），不要按"没有 shadow"
+  去设计 —— 缺的不是符号，是"这些符号背后能换后端"；
+- `getaddrinfo` 不做 `nsswitch.conf` 式的多源聚合；
 - `libnss_*.so.2` 用不了 —— 那些模块依赖 glibc 的调度器、内部符号和版本化
-  ABI，而 musl 的 libc 里根本没有"查找模块"那段代码，不会去 `dlopen` 它们。
+  ABI，而 musl 的 libc 里没有"查找模块"那段代码，不会去 `dlopen` 它们。
 
-要在 musl 上得到 glibc 那种 NSS，只能在 libc 外面自己补。常见四条路：
+**musl 唯一的外部查询钩子是 nscd 协议，不是 nsswitch。** 1.1.7 起，
+`/etc/passwd` / `/etc/group` 里查不到的条目会按 nscd 协议发到
+`/var/run/nscd/socket`。这条钩子有三个限制：只在文件未命中时才用；协议
+本身不支持枚举（`getpwent` 走不通）；是否编进取决于那一版 musl。
+但它的存在意味着，在 musl 上想要"外部用户库"，最省事的一条不是写 shim，
+而是**只写服务端**（`musl-nscd` 就是干这个的）。
+
+要在 musl 上得到 glibc 那种 NSS，也可以在外面自己补。常见四条路：
 符号覆盖 + 自写后端（`LD_PRELOAD`，静态则把 shim `.o` 放在 `-lc` 前）、
-daemon + 瘦客户端 shim（nsss / musl-nscd 那一类）、本地 DNS 转发器（只解决
-hosts）、fork 一份 musl 把 dispatch 编进去。
+daemon + 瘦客户端 shim（nsss 那一类）、本地 DNS 转发器（只解决 hosts）、
+fork 一份 musl 把 dispatch 编进去。
 
 ## hinit 为什么一条都不走
 
@@ -68,9 +77,11 @@ hinit 不做主机名解析：`socket-listen` 只接 unix socket，`chain-to` �
 
 ## 留下的是什么
 
-`HINIT_USE_NSS` 只在一种情形下打开：**glibc + 动态链接**（`meson.build` 只在
-非静态构建时定义它）。它存在的理由是"发行版装机之后，LDAP / sssd / winbind
-里的用户可能真的要 `run-as`"，而那时运行期环境是完整的。
+`HINIT_USE_NSS` 只在一种情形下打开：**glibc + 动态链接**。`nss_args` 挂在
+target 级 `c_args` 上，`hinit` 这个 target 传、`hinit-static` 不传 —— 所以
+"静态 glibc 怎么办"不是靠链接期报错拦下来的，是那个 target 压根没定义它。
+它存在的理由是"发行版装机之后，LDAP / sssd / winbind 里的用户可能真的要
+`run-as`"，而那时运行期环境是完整的。
 
 两条路径对外行为必须一致，这是 `svcid.c` 的约束：数字 uid 直接接受、找不到
 就报错、只写用户时取主组。启动日志里有一行 `run-as 后端: nss|file` 说明实际
@@ -84,4 +95,17 @@ uid，数字不查 passwd（一个还没创建的用户 id 也可以预先写进
 认识 LDAP。
 
 反过来，如果哪天需要一个"能在 musl 上查 LDAP 的 getpwnam"，那是给**普通程序**
-用的东西，应该做成方案 1 或方案 2 那样的独立库/daemon，而不是编进 PID 1。
+用的东西，不是编进 PID 1。那种东西怎么选，按需求分：
+
+| 局面 | 选什么 | 为什么 |
+|---|---|---|
+| 那版 musl 带 nscd 钩子 | **只写服务端**（musl-nscd 那类），零 shim | 程序一行不改；代价是只用得上查询、用不上枚举 |
+| 要枚举、要静态、后端可配 | daemon + 瘦客户端 shim（nsss 那类） | shim 只做 socket 收发，静态可链；daemon 里放目录服务依赖 |
+| 单后端、程序少、动态为主 | 符号覆盖 + 后端编进 shim | 最快落地；但 `LD_PRELOAD` 对 setuid 程序无效，`login` / `su` / `passwd` 全都躲不过 |
+| 只差 hosts | 本地 DNS 转发器 | 不碰 `getaddrinfo` 的 `EAI_*`、canonname 那些细节 |
+| 做发行版 | fork musl | 上游不收，成本自己背 |
+
+前两条的共同前提是"能接受一次 socket 往返"。凡是要求 boot 早期就解析身份的位置
+（PID 1、`initramfs` 里的工具、syslog 之前的东西），这个前提都不成立，只能
+回落本地文件 —— 那就回到了"自己读 `/etc/passwd`"，也就是 hinit 现在的做法。
+
