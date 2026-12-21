@@ -262,7 +262,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     if (o->listen_fd >= 0 || o->ready_name) {
         size_t n = 0;
         if (envp) while (envp[n]) n++;
-        ep = calloc(n + 5, sizeof *ep);
+        ep = (char **)calloc(n + 5, sizeof *ep);
         if (!ep) {
             close(pfd[0]); close(pfd[1]);
             if (op[0] >= 0) { close(op[0]); close(op[1]); }
@@ -291,7 +291,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         int e = errno;
         close(pfd[0]); close(pfd[1]);
         if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        free(ep == (char **)(void *)envp ? NULL : ep);
+        free((void *)ep == (const void *)envp ? NULL : ep);
         return -e;
     }
 

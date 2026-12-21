@@ -717,7 +717,11 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             }
             if (v[0] == '/') memcpy(path, v, evl + 1);
             else if (dir) {
-                memcpy(path, dir, edl);
+                /* NOLINT(bugprone-not-null-terminated-result)：这一行不写
+                 * '\0' 是有意的 —— 下一行补分隔符，再下一行的 memcpy 带
+                 * evl+1，' ' 在那里。分三步写是为了不依赖 snprintf 的
+                 * 截断行为（那才是真会静默出错的地方）。 */
+                memcpy(path, dir, edl);          // NOLINT
                 path[edl] = '/';
                 memcpy(path + edl + 1, v, evl + 1);
             } else {
