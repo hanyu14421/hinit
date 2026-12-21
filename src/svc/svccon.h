@@ -18,4 +18,13 @@ int svc_parse_console_key(const char *k, const char *v, service_t *s,
 /* 全部文件读完之后的跨键校验。 */
 int svc_check_console(const config_t *cfg, char *err, size_t errlen);
 
+/* dinit 的 failure-conditions。 */
+int svc_parse_fail_cond(const char *v, fail_cond_t *out, const char *fname, int lineno,
+                        char *err, size_t errlen);
+
+/* dinit 的 `options = a b c`。已实现的照常生效（含 console 那几个）；
+ * 不实现的报错，不静默忽略。返回 0 / -EINVAL。 */
+int svc_apply_options(service_t *s, const char *v, const char *fname, int lineno,
+                      char *err, size_t errlen);
+
 #endif

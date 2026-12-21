@@ -75,3 +75,61 @@ int svc_check_console(const config_t *cfg, char *err, size_t errlen)
     }
     return 0;
 }
+
+/* dinit 的 `options = a b c`：一个键、值是空格分隔的选项名。
+ *
+ * 放在这里而不是 svclim（纯值层）的原因：一半选项落地到 console 状态，
+ * 另一半（隔离类）是既是 svc 结构上的标志又是本层的语义，分两处处理会
+ * 让"哪些选项认、哪些不认"散在两个文件里。
+ *
+ * 加法语义：dinit manpage 说 options 属 set additively，多行累加，
+ * 所以这里只置位、不清零。 */
+int svc_apply_options(struct service *s, const char *v, const char *fname, int lineno,
+                      char *err, size_t errlen)
+{
+    char buf[256];
+    if (strlen(v) >= sizeof buf) {
+        perr(err, errlen, fname, lineno, "options 太长（上限 %zu）", sizeof buf - 1);
+        return -EINVAL;
+    }
+    memcpy(buf, v, strlen(v) + 1);
+
+    char *save = NULL;
+    int nseen = 0;
+    for (char *w = strtok_r(buf, " \t", &save); w; w = strtok_r(NULL, " \t", &save)) {
+        nseen++;
+        if (!strcmp(w, "no-new-privs"))              s->no_new_privs = 1;
+        else if (!strcmp(w, "signal-process-only"))  s->sig_proc_only = 1;
+        else if (!strcmp(w, "skippable"))            s->skippable     = 1;
+        else if (!strcmp(w, "start-interruptible"))  s->start_intr    = 1;
+        else if (svc_parse_console_key(w, "", s, fname, lineno, err, errlen) == 1) {
+            /* runs-on-console / starts-on-console / shares-console /
+             * unmask-intr / starts-rwfs：console 那层已经实现，直接接过来。 */
+        } else {
+            /* always-chain / kill-all-on-stop / pass-cs-fd / starts-log：
+             * hinit 明确不做，理由在 docs/dinit-compat.md。静默忽略等于让
+             * 用户以为他要的行为已经生效。 */
+            perr(err, errlen, fname, lineno,
+                 "options 里的 '%s' hinit 不实现（理由见 docs/dinit-compat.md）", w);
+            return -EINVAL;
+        }
+    }
+    if (nseen == 0) {
+        perr(err, errlen, fname, lineno, "options 是空的");
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* dinit 的 failure-conditions：什么算"失败"。默认 process-fails（上游
+ * DEFAULT_FAILURE_CONDITIONS，发行版编译出来的常态）。 */
+int svc_parse_fail_cond(const char *v, fail_cond_t *out, const char *fname, int lineno,
+                        char *err, size_t errlen)
+{
+    if (!strcmp(v, "none"))               { *out = FC_NONE;          return 0; }
+    if (!strcmp(v, "process-fails"))      { *out = FC_PROCESS_FAILS; return 0; }
+    if (!strcmp(v, "process-stops"))      { *out = FC_PROCESS_STOPS; return 0; }
+    perr(err, errlen, fname, lineno,
+         "failure-conditions 只接受 none|process-fails|process-stops，得到 '%s'", v);
+    return -EINVAL;
+}

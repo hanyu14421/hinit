@@ -41,14 +41,34 @@ static void t_options(void)
     if (r == 0) { OK(cfg.svcs[0].no_new_privs == 1); OK(cfg.svcs[0].skippable == 1); }
     else printf("      err=%s\n", err);
 
-    /* 不实现的必须报错，不能静默忽略 */
+    /* console 家族已经在 svccon 里实现了，options 里写它要真的接到那个状态上 */
     err[0] = '\0';
     r = cfg_parse(&cfg, 0, "o3",
         "type = process\ncommand = /bin/true\noptions = runs-on-console\n",
         err, sizeof err);
-    OK(r < 0);
-    OK(strstr(err, "不实现") != NULL);
-    OK(strstr(err, "runs-on-console") != NULL);
+    OK(r == 0);
+    if (r == 0) OK(cfg.svcs[0].console_mode == CON_RUNS);
+    else printf("      err=%s\n", err);
+
+    err[0] = '\0';
+    r = cfg_parse(&cfg, 0, "o3b",
+        "type = process\ncommand = /bin/true\noptions = shares-console\n",
+        err, sizeof err);
+    OK(r == 0);
+    if (r == 0) OK(cfg.svcs[0].console_mode == CON_SHARES);
+
+    /* 真正不实现的必须报错，不能静默忽略 */
+    const char *reject[] = { "always-chain", "kill-all-on-stop", "pass-cs-fd", "starts-log" };
+    for (unsigned i = 0; i < sizeof reject / sizeof reject[0]; i++) {
+        char body[256];
+        snprintf(body, sizeof body,
+                 "type = process\ncommand = /bin/true\noptions = %s\n", reject[i]);
+        err[0] = '\0';
+        r = cfg_parse(&cfg, 0, "o3c", body, err, sizeof err);
+        OK(r < 0);
+        OK(strstr(err, "不实现") != NULL);
+        OK(strstr(err, reject[i]) != NULL);
+    }
 
     /* 空的 options 不是「什么都不做」，是一个写坏了的行 */
     err[0] = '\0';

@@ -13,7 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static void settle_exit(service_t *s, int ok, int signaled, uint64_t now);
+static void settle_exit(service_t *s, int ok, int status, uint64_t now);
 
 /* bgprocess 组空探测的间隔。500ms 是折中：孙子的死没人通知，
  * 只能问；问得太勤是空转，问得太懒，"服务已经死了"会晚半秒才被发现。 */
@@ -530,7 +530,7 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         } else {
             s->fail = WIFSIGNALED(status) ? F_SIGNALED : F_EXIT;
             svc_log(s, "start script failed");
-            settle_exit(s, 0, WIFSIGNALED(status), now);
+            settle_exit(s, 0, status, now);
         }
         return;
     }
@@ -621,12 +621,32 @@ void pilot_on_exit(service_t *s, int status, uint64_t now)
         return;
     }
 
-    settle_exit(s, ok, WIFSIGNALED(status), now);
+    settle_exit(s, ok, status, now);
+}
+
+/* 这次退出现在算不算"失败"。和"干净退出"（ok）不是一回事：
+ * failure-conditions = none 时两者可以同时为假 —— 进程确实是崩的，
+ * 但这个服务不把这当失败（常驻的登出监控、oneshot 的探测之类）。 */
+static int exit_failed(const service_t *s, int status)
+{
+    if (s->fail_cond == FC_NONE) return 0;
+    if (status < 0) return 1;                 /* 组空了但不知道原因：按失败算 */
+    if (s->fail_cond == FC_PROCESS_STOPS) return 1;
+    if (WIFSIGNALED(status)) {
+        /* dinit：这几个信号是"故意终止"，不算服务坏了。 */
+        switch (WTERMSIG(status)) {
+        case SIGHUP: case SIGINT: case SIGUSR1: case SIGUSR2: case SIGTERM:
+            return 0;
+        default:
+            return 1;
+        }
+    }
+    return !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 /* 进程没了之后该怎么办：重启策略、次数上限、退避。
  * 两条路都要走它：正常收到 SIGCHLD，和 bgprocess 发现组空了。 */
-static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
+static void settle_exit(service_t *s, int ok, int status, uint64_t now)
 {
     /* 服务到这里就是真的结束了 —— console 的唯一无条件释放点。 */
     console_release_done(s);
@@ -636,8 +656,10 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
      * 系统分配给一个完全无关的进程 —— 于是"服务没起来"看起来像"还在跑"。 */
     s->daemon_pid = 0;
 
+    const int failed = exit_failed(s, status);
+    const int signaled = status >= 0 && WIFSIGNALED(status);
     int want_restart = (s->restart == RS_ALWAYS) ||
-                       (!ok && s->restart == RS_ON_FAIL);
+                       (failed && s->restart == RS_ON_FAIL);
     if (ok && s->type == ST_ONESHOT)
         want_restart = 0;
 
@@ -645,7 +667,7 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
     if (!want_restart) {
         /* 失败但决定不重启：状态落 DOWN，fail 原因留下来 ——
          * 否则 status 里只有一个 down，看不出上次是正常退出还是挂了。 */
-        if (!ok)
+        if (failed)
             s->fail = signaled ? F_SIGNALED : F_EXIT;
         (void)state_go(&s->cur, W_EXITED);
         s->settled = 1;                   /* restart=never 的结束不是"用户要停" */
@@ -670,7 +692,8 @@ static void settle_exit(service_t *s, int ok, int signaled, uint64_t now)
         return;
     }
 
-    s->fail = signaled ? F_SIGNALED : F_EXIT;
+    if (failed)
+        s->fail = signaled ? F_SIGNALED : F_EXIT;
     (void)state_go(&s->cur, W_EXITED_FAILED);
     s->next_ms = now + pilot_backoff_ms(s);
     svc_log(s, "failed -> retry scheduled");
@@ -685,7 +708,7 @@ void pilot_group_gone(service_t *s, uint64_t now)
     /* 组空了，笼子也该拆。拆不掉不算错：目录留着，下次 cgroup_open
      * 走"清空重建"的路径，仍然正确。 */
     if (s->cg_ok && cgroup_remove(s->cg_path) == 0) s->cg_ok = 0;
-    settle_exit(s, 0, 0, now);
+    settle_exit(s, 0, -1, now);   /* 组空了，没有具体 status */
 }
 
 int pilot_stop(service_t *s, uint64_t now)

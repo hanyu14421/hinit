@@ -5,6 +5,7 @@
 #include "svc/svccon.h"
 #include "svc/svclim.h"
 #include "svc/svclex.h"
+#include "svc/subst.h"
 #include "core/prim.h"
 
 #include <errno.h>
@@ -277,17 +278,17 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
         snprintf(err, errlen, "服务名超过 %d 字节: %s", CFG_MAX_NAME - 1, name);
         return -EINVAL;
     }
-    /* 名字会拼进 /run/hinit/<name>.log 和 cgroup 目录名。
-     * 一个 '/' 就是路径穿越，一个空格就要在 shell 里加引号 —— 白名单比黑名单短。 */
+    /* 名字会拼进 /run/hinit/<name>.log 和 cgroup 目录：'/' 是路径穿越，空格要引号
+     * —— 白名单比黑名单短。dinit 的实例名 base@arg 也用这个字符，所以 @ 放行。 */
     if (name[0] == '.' || name[0] == '\0') {
         snprintf(err, errlen, "服务名不能为空或以 '.' 开头: %s", name);
         return -EINVAL;
     }
     for (const char *q = name; *q; q++) {
         const int ok = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
-                       (*q >= '0' && *q <= '9') || *q == '_' || *q == '-' || *q == '.';
+                       (*q >= '0' && *q <= '9') || *q == '_' || *q == '-' || *q == '.' || *q == '@';
         if (!ok) {
-            snprintf(err, errlen, "服务名只允许 [A-Za-z0-9_.-]: %s", name);
+            snprintf(err, errlen, "服务名只允许 [A-Za-z0-9_.@-]: %s", name);
             return -EINVAL;
         }
     }
@@ -307,6 +308,7 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
      * DEFAULT_START_TIMEOUT=60 / DEFAULT_STOP_TIMEOUT=10，restart-delay 0.2）。
      * 以前 stop 是 3000、restart-delay 是 0，而且这两个数写在 pilot.c 的
      * 三目里（`? : 3000`）—— 配置层看不见的默认值等于没有默认值。 */
+    s->fail_cond        = FC_PROCESS_FAILS;   /* dinit 默认 */
     s->start_timeout_ms = 60000;
     s->stop_timeout_ms  = 10000;
     s->restart_delay_ms = 200;
@@ -427,11 +429,21 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             /* @include 把一个文件并进来；@include-opt 在文件不存在时跳过。
              * 路径相对当前文件所在目录，绝对路径直接用。
              * 和 dinit 同一套语法（load-service.h 里 @include / @include-opt）。
-             * 不做的：@include 里的 $VAR、@meta —— 都没有变量这一层。 */
+             * @meta 认了但丢弃（see below）。变量替换是另一层，不在这里。 */
             int opt = 0;
             char *cmd = k + 1;
             if (!strncmp(cmd, "include-opt", 11)) { opt = 1; cmd += 11; }
             else if (!strncmp(cmd, "include", 7))  { cmd += 7; }
+            else if (!strncmp(cmd, "meta", 4)) {
+                /* @meta enable-via <svc>：给 dinitctl enable 用的提示 —— "这个
+                 * 服务要启用时，把它加到谁下面"。hinit 没有 enable 这一步
+                 * （desired 就是唯一真相，改它即生效），所以解析后丢弃。
+                 * 不报错：它对运行行为零影响，报错却会让整份 dinit 配置
+                 * 加载失败 —— 那才是真的不兼容。 */
+                if (!eol) break;
+                p = eol + 1;
+                continue;
+            }
             else {
                 perr(err, errlen, fname, lineno, "未知的 @ 命令 '%s'", k);
                 return -EINVAL;
@@ -529,6 +541,15 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             v = lex_lead(eq + 1);
             lex_rtrim(v);
         }
+
+        /* dinit 的变量替换：值里的 $NAME / ${...} / $1 / $$ 在解析前展开。
+         * 服务参数取名字里的 @ 之后部分（实例名 base@arg）。 */
+        const char *sarg = strchr(name, '@');
+        sarg = sarg ? sarg + 1 : NULL;
+        char vsub[1024];      /* 一个值比单个参数长（command 一整行），别按参数量它 */
+        if (v && subst_value(v, vsub, sizeof vsub, sarg, err, errlen, lineno) < 0)
+            return -EINVAL;
+        if (v) v = vsub;
 
         /* console 那组键先试。它们和其余键没有先后关系，单独一个函数 ——
          * 但必须在链外调用：放进 else-if 里，第一个不匹配的键就会把 cr
@@ -877,6 +898,10 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             else if (!strcmp(k, "signal-process-only"))   s->sig_proc_only = b;
             else if (!strcmp(k, "start-interruptible"))   s->start_intr    = b;
             else                                          s->skippable     = b;
+
+        } else if (!strcmp(k, "failure-conditions")) {
+            if (svc_parse_fail_cond(v, &s->fail_cond, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
 
         } else if (!strcmp(k, "options")) {
             /* dinit 把 several 行为塞进这一个键：options = runs-on-console 之类。

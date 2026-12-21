@@ -450,7 +450,9 @@ with open(os.path.join(sccfg, "e.conf"), "w") as f:
             % (ep, ran))
     # svclex 只认双引号（单引号不分组，整串会被按空格切成 8 个参数撞上限）。
     # 所以外层双引号，里面给 trap 用单引号 —— sh 收得到原文，$$ 由它展开。
-    f.write('command = /bin/sh -c "echo $$ > %s; trap \'echo sig > %s\' USR1; '
+    # 四个 $：dinit 的变量替换把 $$ 压成一个字面 $（与 dinit 一致，不然真实
+    # dinit 服务文件里的 $$ 全错），所以这里要写 $$$$ 才能让 sh 见到 $$。
+    f.write('command = /bin/sh -c "echo $$$$ > %s; trap \'echo sig > %s\' USR1; '
             'while :; do sleep 0.2; done"\n' % (ep, sig))
 scsock = os.path.join(tmp, "sc.sock")
 env8 = dict(os.environ, HINIT_DIR=sccfg, HINIT_SOCK=scsock,

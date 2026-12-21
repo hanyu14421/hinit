@@ -73,6 +73,16 @@ typedef enum {
     RS_ALWAYS,        /* 任何退出都重启 */
 } restart_t;
 
+/* dinit 的 failure-conditions：什么算"失败"（不是"退出"）。
+ * process-stops 任何停止都算；process-fails 只有非零退出、或被"非故意"
+ * 信号杀掉才算 —— dinit 把 SIGHUP/SIGINT/SIGUSR1/SIGUSR2/SIGTERM 视为
+ * 故意终止，登出/管理动作不该被记成服务坏了。 */
+typedef enum {
+    FC_NONE = 0,       /* 退出一律不算失败 */
+    FC_PROCESS_FAILS,  /* 默认：非零退出 / 非故意信号 */
+    FC_PROCESS_STOPS,  /* 任何停止都算失败 */
+} fail_cond_t;
+
 typedef enum {
     ST_PROCESS = 0,   /* exec 成功即 UP，退出即结束 */
     ST_ONESHOT,       /* 跑完 0 退出算完成，不再起 */
@@ -190,6 +200,7 @@ typedef struct service {
     /* triggered：被 trigger 过没有。粘性 —— 置 1 之后不再回到 0 */
     int         triggered;
     restart_t   restart;
+    fail_cond_t fail_cond;            /* failure-conditions，默认 process-fails */
     uint64_t    restart_delay_ms;
     unsigned    restart_max;          /* 窗口内最多几次，0 = 无限 */
     /* dinit 的 restart-limit-interval：restart_max 限的是"这个窗口内的次数"，

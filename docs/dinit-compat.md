@@ -663,3 +663,55 @@ A 档的 `format` / `noreturn` / `unreachable`、B 档的 `__builtin_expect` /
 
 选它的代价是 hinit 自己那些按毫秒写的配置（`stop-timeout = 500`）会静默变成
 500 秒。hinit 还没有外部用户，代价只是改自己的测试和 README，越拖越贵。
+
+## 变量替换（`$NAME` / `${...}` / `$1` / `$$`）
+
+dinit 在解析每个值之前展开一次。hinit 现在做同样的事，在键分发之前统一对
+值做一遍（`src/svc/subst.c`）。
+
+认：`$$` → 字面 `$`；`$NAME`；`${NAME}`；`${NAME:-w}`（未定义**或空**）；
+`${NAME-w}`（未定义）；`${NAME:+w}`（已定义且非空）；`${NAME+w}`（已定义）；
+`$1` / `${1}` = 服务参数（实例名 `base@arg` 的 `arg`，没有则按未定义）。
+未定义的变量展开成空串 —— 一份配置能不能加载，不该取决于运行环境里恰好有没有某个变量。
+
+**不认**：`$/NAME`。它要的是"展开后按空白再分词"，改的是 argv 的形状而不是
+一段文本，报错并说明原因，不静默当作 `$NAME`。
+
+三条与 dinit 的已知差异，都是"层"的问题而不是实现偷懒：
+
+1. **替换用的环境**：dinit 的有效环境是"服务 env-file > `load-options` > dinit 进程环境"，前面两层在加载期还没生效（env-file 要读文件、`export-passwd-vars` 要真实 uid）。hinit 查的是进程环境，也就是 dinit 的第三层。
+2. **`command` / `stop-command` 的替换时机**：dinit 是先分词再逐项替换，所以含空格的变量值不会撑成两个参数；hinit 目前是在整行值上替换再分词。已知差异，实测影响面是"变量值里带空格且要当一个参数"。`test_subst.c` 已经钉住了 argv 层的行为（含空格不分裂），接线还剩一步。
+3. **`$$` 会吃掉 shell 的 `$$`**：要写 `$$$$`。这是 dinit 本来的行为，不是 hinit 的偏差 —— 真实 dinit 服务文件里都是这么写的。
+
+## `options` 里现在真的生效的
+
+上一节列的 13 个取值里，接通情况：
+
+| 取值 | 状态 |
+|---|---|
+| `runs-on-console` / `starts-on-console` / `shares-console` | 生效（转 `svc_parse_console_key`） |
+| `unmask-intr` / `starts-rwfs` | 接受，无操作（hinit 从不屏蔽 SIGINT、不参与 rwfs 挂载） |
+| `no-new-privs` / `signal-process-only` / `skippable` / `start-interruptible` | 生效 |
+| `always-chain` / `kill-all-on-stop` / `pass-cs-fd` / `starts-log` | 明确报错，不静默接受 |
+
+把"接受但无操作"和"明确报错"分开是有意的：`unmask-intr` 是"不要多做一件事"，
+hinit 本来就没做，接受它是诚实的；`always-chain` 要改的是依赖链的求值方式，
+接受而不实现会让配置看起来能用、跑起来不对。
+
+## `failure-conditions`
+
+`none | process-fails | process-stops`，默认 `process-fails`。判在
+`pilot.c` 的 `exit_failed()`：`process-fails` 下 `WIFSIGNALED` 且信号属于
+`SIGHUP`/`SIGINT`/`SIGUSR1`/`SIGUSR2`/`SIGTERM` 视为"故意终止"、不算失败
+（dinit 的白名单），其余按非零退出判。
+
+## `@meta`
+
+`@meta enable-via <服务名>` 解析后丢弃。它对运行行为零影响（hinit 没有
+enable 这一步 —— desired 就是唯一真相，改它即生效），但报错会让整份 dinit
+配置加载失败。
+
+## 实例名 `base@arg`
+
+服务名白名单加入了 `@`，`$1` 取 `@` 之后的部分。`/run/hinit/<name>.log` 和
+cgroup 目录用整串，所以同一份配置起多个实例不会互相覆盖。
