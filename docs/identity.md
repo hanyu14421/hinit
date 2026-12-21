@@ -322,8 +322,13 @@ lookup_group("fakegroup")   rc=0 gid=7101
 不挂 socket 时 `fakeuser` 那条变成 `rc=-2`。也就是说：`fakeuser` 在本地
 文件里并不存在，hinit 是从 `sd-nssd` 拿到的 uid/gid，而后端名报出来的就是 `file+nscd`。
 
-这条不进 `tests/test_svcid.c` —— 它明确写着不搭外部后端。要复现得先有
-`sd-nssd` 和 musl 工具链，属一次性验证，步骤记在这里。
+这条不进 `tests/test_svcid.c` —— 它明确写着不搭外部后端。要复现用
+`tools/check-nscd-e2e.sh`：给它 `SD_NSSD` 加上 `MUSL_CC`（或 `CHROOT_ROOT`），
+缺任一项就退 77 变 SKIP。
+
+判据是双向的：有服务端时 `fakeuser` 必须是 `0 7101 7101`，拿掉服务端后同一个
+查询必须回落 `-2`。往本地 `/etc/passwd` 里也写一条 `fakeuser`，反向那条会红 ——
+所以它真的能区分「经由 nscd 拿到」和「从本地文件读到」，而不是碰巧查到了。
 
 ### 三条固有限制
 

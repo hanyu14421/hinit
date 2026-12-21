@@ -233,6 +233,11 @@ test_svcid = executable('test_svcid',
   override_options: ['b_ndebug=true'])
 test('svcid', test_svcid, suite: 'unit')
 
+# run-as 走外部后端那条路，单元测试里不搭（见 test_svcid.c 的注释）。
+# 这个脚本补那个缺口：需要 sd-nssd 与 musl 编译器，缺任一项就退 77 变 SKIP，
+# 所以在 CI 里它只保证脚本本身还能跑到 skip 分支。
+test('nscd-e2e', find_program('tools/check-nscd-e2e.sh'), suite: 'unit')
+
 test_control = executable('test_control',
   'tests/test_control.c', 'src/svc/control.c', 'src/svc/sock.c',
   'src/svc/svclog.c', 'src/svc/svcid.c', 'src/svc/svclex.c', 'src/core/state.c',
