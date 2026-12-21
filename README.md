@@ -301,6 +301,12 @@ exec 失败会回落到正常关机；exec 成功之后那个程序就是 PID 1�
 
 两条路径的对外行为一致：数字 uid 直接接受、找不到就报错、只写用户时取主组。
 
+**为什么不给 musl 补一层 NSS**：静态构建一个 libc 身份接口都不引用
+（`nm build/hinit-static` 里 `getpwnam*` / `initgroups` / `dlopen` 全是零），
+它自己解析 `/etc/passwd`、`/etc/group`。而在 PID 1 位置上，"daemon + shim"
+那类方案（nsss / musl-nscd）是死结 —— hinit 是启动者，那个 daemon 还没起。
+理由与 `nm` 证据写在 [docs/identity.md](docs/identity.md)。
+
 ```conf
 run-as = nobody
 nice = 5

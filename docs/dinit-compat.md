@@ -743,4 +743,4 @@ cgroup 目录用整串，所以同一份配置起多个实例不会互相覆盖�
   拿到 `USER=root`，比加载失败难查得多。
 
 `export-passwd-vars` 依赖真实账号文件；只看 `/etc/passwd` 就够，静态构建里
-不碰 NSS（和 run-as 的后端选择同一套规则）。
+不碰 NSS（和 run-as 的后端选择同一套规则，见 [identity.md](identity.md)）。
