@@ -252,7 +252,10 @@ static void reap_until_quiet(int max_ms)
 {
     for (int waited = 0; waited < max_ms; waited += 10) {
         pid_t p; int st;
-        while (prim_reap(&p, &st) == 0) { }
+        int r;
+        while ((r = prim_reap(&p, &st)) == 0) { }
+        /* ECHILD：一个子进程都没有了，再等下去只是白等 500ms。 */
+        if (r == 2) return;
         struct timespec ts = { 0, 10 * 1000000 };
         nanosleep(&ts, NULL);   /* waive:C4 等已 SIGKILL 的子进程死透，有 500ms 上限，不进主循环 */
     }

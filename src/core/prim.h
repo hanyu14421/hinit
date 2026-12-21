@@ -134,7 +134,12 @@ WUR int prim_spawn_at(char *const argv[], char *const envp[], const char *join_f
                       const char *wd, int out_mode, int *out_rd, pid_t *out_pid)
     NONNULL(1, 7);
 
-/* waitpid(-1, WNOHANG)。0 = 收到一个（填 out），1 = 暂时没有，负 = 出错。 */
+/* waitpid(-1, WNOHANG)。
+ *   0 = 收到一个（填 out）
+ *   1 = 暂时没有：还有子进程，只是都还活着
+ *   2 = 一个子进程都没有了（ECHILD）—— "从此不会再有"，与 1 是两件事
+ *   负 = 出错 */
+
 WUR int prim_reap(pid_t *out_pid, int *out_status);
 
 /* 读整个文件，返回字节数或 -errno。 */

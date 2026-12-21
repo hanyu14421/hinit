@@ -334,14 +334,13 @@ int pilot_start(service_t *s, uint64_t now)
          * "已 fork，未确认"，internal 根本没有 fork 这一步。
          * 也不置 done：done 是 oneshot 的"跑完过"，internal 靠 UP 表达就绪，
          * 停了就该重新算不满足，否则依赖会一直以为它还在。 */
-        if (state_go(&s->cur, W_READY) < 0)
-            return -EPERM;
+        /* 非法转换在这里是 abort，不是可以返回的错误 —— 见 state_go 的契约。 */
+        (void)state_go(&s->cur, W_READY);
         svc_log(s, "up (%s)", s->type == ST_TRIGGERED ? "triggered" : "internal");
         return 0;
     }
 
-    if (state_go(&s->cur, W_START) < 0)
-        return -EPERM;
+    (void)state_go(&s->cur, W_START);
 
     return spawn_now(s, now, 0);
 }

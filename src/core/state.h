@@ -69,7 +69,16 @@ const char *why_name(why_t w);
 #define S_SAME ((state_t)255)
 state_t state_next(state_t from, why_t why);
 
-/* 唯一写入口。0 = 已生效；-EPERM = 该理由在当前态无意义，*cur 不变。
+/* 唯一写入口。0 = 已生效。
+ *
+ * 非法的 (当前态, 理由)：先记账（g_violations + 上一对）、打一行 stderr，
+ * 然后 assert —— 也就是**产品里必然 abort**。返回值里的 -EPERM 只在定义了
+ * NDEBUG 时才到达（assert 被删掉），而 meson.build 对 hinit 钉了
+ * b_ndebug=false，所以它只对"拿 -DNDEBUG 穷举表"的测试有意义。
+ *
+ * 因此调用点应当写 (void)state_go(...)：这里没有可恢复的错误，
+ * 写 if (state_go(...) < 0) return -EPERM; 是一段永远不会执行的代码，
+ * 却让人以为存在恢复路径。
  *
  * 没有 state_set：状态转移必须给理由。留一个"直接设成某态"的入口，
  * 就等于把表降级成建议 —— 谁都可以绕过它，而绕过的那行代码不会报错。 */

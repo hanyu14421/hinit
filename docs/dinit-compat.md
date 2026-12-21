@@ -542,6 +542,39 @@ gcc 16.2.1 和 chimera 的 clang 23.1.7 都是这样。
    `printf "int main(void){return 0;}\n" > /tmp/p.c` 编一次，失败时打
    `::error::` 并附编译器原话（`head -3 /tmp/p.err`）。
 
+## 一次 review 的核实结果：三条成立、两条不成立
+
+外部 review 提了四条，另外一条是本项目自查。逐条对过代码：
+
+**成立、已改：**
+
+- `state.c` 开头那句"这张表 20 条边"是旧的，表里实际 28 条。已经加判据 C18：
+  注释里的数字必须等于 `TRANSITIONS` 展开后的实际行数（注入验证过，写 20 就红）。
+  这个文件通篇在讲"表不该是作者的黑箱"，第一行的数字和表不一致，那句话本身就是反例。
+- `state_go` 的返回值契约和实现不符：`assert` 在 `return -EPERM` 之前，而
+  `meson.build` 对 hinit 钉了 `b_ndebug=false`，所以 `-EPERM` 在任何构建里都到不了。
+  `pilot.c` 那两处 `if (state_go(...) < 0) return -EPERM;` 是永远不会执行的代码，
+  却让人以为存在恢复路径。已改成 `(void)state_go(...)`，契约注释重写：
+  非法转换是"留证据再 abort"，`-EPERM` 只对拿 `-DNDEBUG` 穷举表的测试有意义。
+- `prim_reap` 把 `p == 0`（还有子进程，只是都活着）和 `ECHILD`（一个都没有了）
+  混成同一个 `1`。已拆成 `1` / `2`。`reap_until_quiet()` 现在拿到 `2` 就立刻返回 ——
+  关机时没有子进程就不必空等 500ms；排查"为什么还有进程没死"时也不必再从
+  "暂时没有"里猜。实测：子进程活着时 `1`，收干净后 `2`。
+
+**不成立（有代码为证）：**
+
+- "因硬依赖丢失被停的服务，`stop_cause` 会被升级成 `SC_ESCALATED`，日志变成
+  SIGKILL after timeout，真原因被覆盖" —— 升级点在 `sched.c` 的
+  `if (s->stop_cause == SC_REQUEST) s->stop_cause = SC_ESCALATED;`，
+  条件只认 `SC_REQUEST`。`SC_DEPFAIL`（`pilot.c` 里 `why == W_DEPS_LOST` 时设）
+  不会被覆盖，日志仍然打 `stopped (hard dependency lost)`。
+  `SC_ESCALATED` 本来就是"怎么停的"而不是"第二个原因"，`control.c` 的
+  文案表里也是这么分的。
+- "首条 start 失败留下的 `F_EXEC` 在成功路径上没人清" —— `pilot.c` 的
+  `s->fail = F_NONE;` 在 spawn 成功之后的公共路径上，位置在
+  scripted / recovering / ready-notification 各分支的 return 之前，所以每一类
+  服务成功启动时都会清掉。
+
 ## 编译器扩展：只用能换到"更早发现"的那几条
 
 一份外部清单把 GNU 扩展排成三档建议采用。逐条对过代码之后的结论是：

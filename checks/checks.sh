@@ -163,6 +163,23 @@ hr "C17 重启上限只走 pilot_restart_over_limit"
 H=$(src | xargs grep -nE 'restarts[[:space:]]*[<>]=?[[:space:]]*s->restart_max' 2>/dev/null | head -6)
 if [ -n "$H" ]; then fail "绕过统一判据:"; echo "$H"; else pass "判据唯一"; fi
 
+# ── C18 状态表边数：注释里的数字必须等于表里实际行数 ──────────────────
+# 坑: state.c 开头那句"状态机就是这张表：N 条边"是读者对这张表的第一印象，
+#     表改了没人改它，于是注释说 20 条、实际 28 条 —— 而文件通篇在讲
+#     "表不该是作者的黑箱"。数字对不上，那句话就是反例本身。
+if [ -f src/core/state.c ]; then
+  hr "C18 状态表边数：注释里的数字等于表里实际行数"
+  DECL=$(grep -oE '[0-9]+ 条边' src/core/state.c | head -1 | grep -oE '^[0-9]+')
+  REAL=$(awk '/^#define TRANSITIONS/,/^$/' src/core/state.c | grep -cE '^ +X\(')
+  if [ -z "$DECL" ]; then
+    fail "找不到「N 条边」这句 —— 注释被删了还是改了说法"
+  elif [ "$DECL" != "$REAL" ]; then
+    fail "注释写 $DECL 条边，表里实际 $REAL 条"
+  else
+    pass "注释与表一致（$REAL 条）"
+  fi
+fi
+
 printf '\n=== %d 项命中 ===\n' "$NFAIL"
 [ "$NFAIL" -eq 0 ]
 
