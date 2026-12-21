@@ -150,8 +150,8 @@ jobs:
             # 这行以前被外层的 `| tee` 吞掉退出码，一直是假绿 ——
             # 现在 defaults 加了 pipefail 才露出来。所以失败时必须把现场打出来，
             # 否则 annotation 里只剩一句 "exit code 1"，等于没信息。
-            if ! grep -q "run-as 后端: file" backend.log; then
-              echo "::error::hinit --user 在 chimera 里没打出 'run-as 后端: file'"
+            if ! grep -q "run-as 后端: file+nscd" backend.log; then
+              echo "::error::hinit --user 在 chimera 里没打出 'run-as 后端: file+nscd'"
               echo "--- backend.log 全文 ---"
               cat backend.log
               echo "--- 当前目录 ---"

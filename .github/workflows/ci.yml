@@ -70,7 +70,7 @@ jobs:
             exit 1
           fi
 
-      - name: run-as backend must be nss on glibc/dynamic
+      - name: run-as backend must be file+nss on glibc/dynamic
         if: matrix.cc == 'gcc' && matrix.buildtype == 'debug'
         run: |
           mkdir -p /tmp/u/run /tmp/u/cfg
@@ -78,7 +78,7 @@ jobs:
           HINIT_DIR=/tmp/u/cfg XDG_RUNTIME_DIR=/tmp/u/run \
             timeout 8 ./build/hinit --user > backend.log 2>&1 || true
           cat backend.log
-          grep -q "run-as 后端: nss" backend.log
+          grep -q "run-as 后端: file+nss" backend.log
 
       - name: Test
         run: meson test -C build --print-errorlogs 2>&1 | tee evidence/test.log
@@ -396,7 +396,7 @@ jobs:
             -append "console=ttyS0 panic=-1 quiet" -nographic -no-reboot \
             -m 512 -smp 1 -nic none 2>&1 | tee boot.log || true
           grep -q "loaded 1 services" boot.log
-          grep -q "run-as 后端: file" boot.log   # 静态构建不该把 NSS 编进去
+          grep -q "run-as 后端: file$" boot.log   # 静态 glibc：只有文件这一条，结尾不能是 +nss
           grep -q "chain-to: /bin/chain" boot.log
           grep -q "chained: pid1=1 " boot.log   # $$=1 = 这个脚本就是 PID 1
           grep -qE "Power down|shutting down" boot.log
@@ -448,7 +448,7 @@ jobs:
             || { echo "::error::只启动过 $boots 次 —— SIGINT 没有走到 reboot(RB_AUTOBOOT)"; tail -40 reboot.log; exit 1; }
 
           # 每一轮都必须把服务真的带起来，不能是"重启了一个空壳"。
-          ok=$(grep -c "run-as 后端: file" reboot.log || true)
+          ok=$(grep -c "run-as 后端: file$" reboot.log || true)
           test "$ok" -ge 2 \
             || { echo "::error::启动 $boots 次但只有 $ok 次真的加载了配置"; tail -40 reboot.log; exit 1; }
 
@@ -619,7 +619,7 @@ jobs:
           sudo grep "没有 pid namespace 的 1 号身份" /tmp/chroot.log > /dev/null \
             || { echo "::error::退出语义没讲清楚"; exit 1; }
 
-      # run-as 从进仓库到现在只测过"后端选对了"（run-as 后端: nss|file 那行），
+      # run-as 从进仓库到现在只测过"后端选对了"（run-as 后端: file|file+nss|file+nscd 那行），
       # 从没测过 setuid 真的生效。README 自己写着"配置里写了 run-as 却还在 root
       # 下跑是最糟的结果" —— 而这个最糟的结果一次都没被反向验证过。
       # 两个构建各跑一次：动态走 NSS，静态走 file。fill_groups_local() 只在
