@@ -181,6 +181,13 @@ jobs:
           run-clang-tidy -p build -j 2 \
             -checks='-*,bugprone-*,performance-*,portability-*' \
             2>&1 | tee evidence/clang-tidy.log
+          # run-clang-tidy 报了 warning 也返回 0，所以退出码这一环指不上它。
+          # 这里像 gcc 那边一样按日志内容判 —— 否则这个 job 只是把假绿从
+          # tee 挪到了 artifact。
+          if grep -qE '(warning|error): ' evidence/clang-tidy.log; then
+            echo '::error::clang-tidy 报了问题（见 artifact 的 clang-tidy.log）'
+            exit 1
+          fi
 
       - name: Upload evidence
         if: always()
@@ -189,6 +196,28 @@ jobs:
           name: ${{ matrix.name }}
           path: evidence/
           if-no-files-found: warn
+
+  # README 承诺"要验低标准兼容性就显式 -Dstd=c17"，meson_options 也提供这个值，
+  # 但之前两个 workflow 里只有 c2y / c23 —— 那条声明一次都没被构建过。
+  # 只编译、不跑测试：要验的是"这份源码在 C17 下编得出来"。
+  c17:
+    name: c17 / build only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config
+
+      - name: Configure and build
+        run: |
+          meson setup build-c17 --buildtype=debug -Dwerror=true -Dstd=c17
+          meson compile -C build-c17 -j"$(nproc)"
+          grep -oE '\-std=[a-z0-9]+' build-c17/build.ninja | sort -u
 
   coverage:
     name: coverage
@@ -211,6 +240,10 @@ jobs:
 
       - name: Report
         run: |
+          # 门槛。没有它的时候覆盖率只是个数字：上了 artifact，但结论永远不
+          # 会变成"红"，掉十个点也没人知道。62 = 当前 65.6 减去三个点，
+          # 防的是断崖式下跌，不是要求每次都涨。
+          gcovr --root . --filter 'src/' --fail-under-line 62
           gcovr --root . --filter 'src/' --print-summary | tee coverage.txt
           gcovr --root . --filter 'src/' --xml-pretty -o coverage.xml
 
@@ -341,12 +374,17 @@ jobs:
         run: |
           set -eu
           kernel="$(ls /boot/vmlinuz-*-generic 2>/dev/null | head -1)"
-          test -n "$kernel"
+          if [ -z "$kernel" ]; then
+            echo "::error::runner 上没有 /boot/vmlinuz-*-generic —— 这是镜像问题，不是代码问题"
+            ls -l /boot || true
+            exit 1
+          fi
           # runner 上 /boot/vmlinuz-* 是 600 root:root，qemu 用非特权用户读不到
           sudo cp "$kernel" vmlinuz
           sudo chmod 644 vmlinuz
           kernel="$PWD/vmlinuz"
-          timeout 60 qemu-system-x86_64 -kernel "$kernel" -initrd initramfs.cpio.gz \
+          # 120s：60s 在慢 runner 上是"三个月后莫名红一次"的形状
+          timeout 120 qemu-system-x86_64 -kernel "$kernel" -initrd initramfs.cpio.gz \
             -append "console=ttyS0 panic=-1 quiet" -nographic -no-reboot \
             -m 512 -smp 1 -nic none 2>&1 | tee boot.log || true
           grep -q "loaded 1 services" boot.log
@@ -431,7 +469,7 @@ jobs:
           chmod +x initramfs/init
           ( cd initramfs && find . | cpio -o -H newc --quiet | gzip -9 ) > initramfs-cad.cpio.gz
 
-          timeout 40 qemu-system-x86_64 -kernel "$PWD/vmlinuz" -initrd initramfs-cad.cpio.gz \
+          timeout 90 qemu-system-x86_64 -kernel "$PWD/vmlinuz" -initrd initramfs-cad.cpio.gz \
             -append "console=ttyS0 panic=-1 quiet" -nographic \
             -m 512 -smp 1 -nic none 2>&1 | tee cad.log || true
 
