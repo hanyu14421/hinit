@@ -597,7 +597,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             int r = lex_split(v, cfg->args[idx], cfg->argv[idx], "command",
                                err, errlen, lineno);
             if (r < 0) return r;
-            if (subst_argv(cfg->args[idx], cfg->argv[idx], sarg, err, errlen, lineno) < 0)
+            if (subst_argv(cfg->args[idx], CFG_MAX_ARGS, cfg->argv[idx], sarg, err, errlen, lineno) < 0)
                 return -EINVAL;
             s->argv  = cfg->argv[idx];
             ctx->have_cmd = 1;
@@ -820,7 +820,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             if (lex_split(v, cfg->stop_args[idx], cfg->stop_argv[idx], "stop-command",
                           err, errlen, lineno) < 0)
                 return -EINVAL;
-            if (subst_argv(cfg->stop_args[idx], cfg->stop_argv[idx], sarg,
+            if (subst_argv(cfg->stop_args[idx], CFG_MAX_ARGS, cfg->stop_argv[idx], sarg,
                            err, errlen, lineno) < 0)
                 return -EINVAL;
             s->stop_argv = cfg->stop_argv[idx];

@@ -52,7 +52,24 @@ int main(void)
     OK(cfg.svcs[0].argv != NULL && cfg.svcs[0].argv[1] != NULL &&
        !strcmp(cfg.svcs[0].argv[1], "[]"));
 
-    /* ⑥ 超长值：报错而不是截断 —— 截断的命令会跑起来但参数是错的。 */
+    /* ⑥ $/NAME 在命令行里真的会撑成多个参数 */
+    setenv("HINIT_CS_ARGS", "-l -a /tmp", 1);
+    OK(P("a", "type = process\ncommand = /bin/ls $/HINIT_CS_ARGS\n") == 0);
+    OK(cfg.svcs[0].argv != NULL);
+    OK(cfg.svcs[0].argv[1] && !strcmp(cfg.svcs[0].argv[1], "-l"));
+    OK(cfg.svcs[0].argv[2] && !strcmp(cfg.svcs[0].argv[2], "-a"));
+    OK(cfg.svcs[0].argv[3] && !strcmp(cfg.svcs[0].argv[3], "/tmp"));
+    OK(cfg.svcs[0].argv[4] == NULL);
+
+    /* 同样的值走 $NAME 就是一个参数（含空格） */
+    OK(P("a", "type = process\ncommand = /bin/ls $HINIT_CS_ARGS\n") == 0);
+    OK(cfg.svcs[0].argv[1] && !strcmp(cfg.svcs[0].argv[1], "-l -a /tmp"));
+    OK(cfg.svcs[0].argv[2] == NULL);
+
+    /* ⑦ 单值键里出现 $/ 要明确报错，不静默当 $NAME（单值键没有"多个"） */
+    OK(P("a", "type = process\ncommand = /bin/true\nlogfile = $/HINIT_CS_ARGS\n") < 0);
+
+    /* ⑧ 超长值：报错而不是截断 —— 截断的命令会跑起来但参数是错的。 */
     {
         char big[1300];
         memset(big, 'x', sizeof big - 1);

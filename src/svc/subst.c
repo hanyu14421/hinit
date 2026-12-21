@@ -110,7 +110,10 @@ static int expand_braced(const char **pp, char *out, size_t cap, size_t *o,
 }
 
 int subst_value(const char *in, char *out, size_t cap, const char *arg,
-                char *err, size_t errlen, int lineno)
+                char *err, size_t errlen, int lineno);
+
+static int expand_into(const char *in, char *out, size_t cap, const char *arg,
+                       int allow_slash, char *err, size_t errlen, int lineno)
 {
     size_t o = 0;
     for (const char *p = in; *p; ) {
@@ -124,10 +127,33 @@ int subst_value(const char *in, char *out, size_t cap, const char *arg,
             continue;
         }
         if (p[1] == '/') {
-            perr(err, errlen, NULL, lineno,
-                 "$/NAME（展开后再分词）还没实现：它要改参数表的形状，"
-                 "不是一次文本替换能表达的");
-            return -EINVAL;
+            if (!allow_slash) {
+                perr(err, errlen, NULL, lineno,
+                     "$/NAME 只能用在命令行参数里：它要改参数表的形状，"
+                     "单值键（logfile / working-dir 之类）没有「多个参数」可言");
+                return -EINVAL;
+            }
+            /* $/NAME：值和 $NAME 一样，区别在调用方——命令行那边会把
+             * 展开结果按空白再分一次词。这里只管把值放进来。 */
+            const char *name = p + 2;
+            const char *q = name;
+            if (!is_name_start(*q)) {
+                perr(err, errlen, NULL, lineno, "$/ 后面要跟变量名");
+                return -EINVAL;
+            }
+            while (is_name_char(*q)) q++;
+            char nm[64];
+            const size_t nlen = (size_t)(q - name);
+            if (nlen >= sizeof nm) {
+                perr(err, errlen, NULL, lineno, "变量名太长（%zu 字符）", nlen);
+                return -EINVAL;
+            }
+            memcpy(nm, name, nlen);
+            nm[nlen] = '\0';
+            const char *val = env_get(nm, nlen);
+            if (val && put_str(out, cap, &o, val) < 0) goto overflow;
+            p = q;
+            continue;
         }
         if (p[1] == '{') {
             int r = expand_braced(&p, out, cap, &o, arg);
@@ -175,21 +201,93 @@ overflow:
     return -ENOSPC;
 }
 
-int subst_argv(char storage[][128], char **argv, const char *arg,
+/* 一次展开后按空白切成词。返回词数，负数 = 出错。
+ * dinit 的 $/NAME 就是这个意思：变量值里的空白当分隔符，撑成多个参数。 */
+static int split_words(const char *src, const char *arg, char storage[][128],
+                       int base, int cap, char *err, size_t errlen, int lineno)
+{
+    char tmp[1024];
+    if (expand_into(src, tmp, sizeof tmp, arg, 1, err, errlen, lineno) < 0) return -EINVAL;
+
+    int n = 0;
+    for (const char *p = tmp; *p; ) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != ' ' && *e != '\t') e++;
+        const size_t len = (size_t)(e - p);
+        if (cap > 0) {
+            if (base + n >= cap) {
+                perr(err, errlen, NULL, lineno,
+                     "命令行参数超过 %d 项（$/NAME 展开出来的词也算）", cap);
+                return -EINVAL;
+            }
+            if (len + 1 > sizeof storage[0]) {
+                perr(err, errlen, NULL, lineno, "参数超过 %zu 字节", sizeof storage[0] - 1);
+                return -EINVAL;
+            }
+            memcpy(storage[base + n], p, len);
+            storage[base + n][len] = '\0';
+        }
+        n++;
+        p = e;
+    }
+    return n;
+}
+
+int subst_argv(char storage[][128], int cap, char **argv, const char *arg,
                char *err, size_t errlen, int lineno)
 {
-    /* 就地：一个 token 替换后可能变长（环境变量的值比 $NAME 长），
-     * 所以先展开到临时，再考回原槽。超长就报错，不截断 —— 截断的
-     * 命令会让服务跑起来但参数是错的，那比起不来难查得多。 */
+    /* 两遍：先数总词数（$/ 可能把一项撑成好几项，容量要提前判），
+     * 再从后往前写。从头写会踩掉还没读到的 argv[i+1] —— storage 和
+     * argv 指向的是同一片内存。 */
+    int total = 0;
     for (int i = 0; argv[i]; i++) {
-        char tmp[128];
-        if (subst_value(argv[i], tmp, sizeof tmp, arg, err, errlen, lineno) < 0)
-            return -EINVAL;
-        if (tmp[0] == '\0' && argv[i][0] != '\0') {
-            /* 整个参数展开成空：dinit 会留下一个零长度参数。照做。 */
+        if (strstr(argv[i], "$/")) {
+            const int w = split_words(argv[i], arg, storage, 0, 0, err, errlen, lineno);
+            if (w < 0) return -EINVAL;
+            total += w;
+        } else {
+            total++;
         }
-        memcpy(storage[i], tmp, strlen(tmp) + 1);
-        argv[i] = storage[i];
     }
+    if (total > cap) {
+        perr(err, errlen, NULL, lineno,
+             "命令行参数超过 %d 项（$/NAME 展开出来的词也算）", cap);
+        return -EINVAL;
+    }
+
+    int nargs = 0;
+    while (argv[nargs]) nargs++;
+
+    int pos = total;
+    for (int i = nargs - 1; i >= 0; i--) {
+        if (strstr(argv[i], "$/")) {
+            int w = split_words(argv[i], arg, storage, 0, 0, err, errlen, lineno);
+            if (w < 0) return -EINVAL;
+            pos -= w;
+            if (split_words(argv[i], arg, storage, pos, cap, err, errlen, lineno) != w)
+                return -EINVAL;
+        } else {
+            char tmp[1024];
+            if (expand_into(argv[i], tmp, sizeof tmp, arg, 0, err, errlen, lineno) < 0)
+                return -EINVAL;
+            const size_t len = strlen(tmp);
+            if (len + 1 > sizeof storage[0]) {
+                perr(err, errlen, NULL, lineno, "参数超过 %zu 字节", sizeof storage[0] - 1);
+                return -EINVAL;
+            }
+            pos -= 1;
+            memcpy(storage[pos], tmp, len + 1);
+        }
+    }
+    for (int i = 0; i < total; i++) argv[i] = storage[i];
+    argv[total] = NULL;
     return 0;
+}
+
+int subst_value(const char *in, char *out, size_t cap, const char *arg,
+                char *err, size_t errlen, int lineno)
+{
+    return expand_into(in, out, cap, arg, 0, err, errlen, lineno);
 }
