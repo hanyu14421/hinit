@@ -296,7 +296,9 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
         int e = errno;
         close(pfd[0]); close(pfd[1]);
         if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        if (ep_owned) free(ep);
+        /* NOLINT：free 的参数是 void *，所以任何 char ** 走到这里都算一次
+         * 多级转换 —— 这是标准库接口的形状，不是我们能改的。 */
+        if (ep_owned) free(ep);   // NOLINT(bugprone-multi-level-implicit-pointer-conversion)
         return -e;
     }
 
@@ -475,7 +477,7 @@ int prim_spawn_opts(char *const argv[], char *const envp[],
     }
 
     /* 父进程：等握手。成功则读到 EOF（管道被 exec 关掉），失败则读到 errno。 */
-    if (ep_owned) free(ep);
+    if (ep_owned) free(ep);       // NOLINT(bugprone-multi-level-implicit-pointer-conversion)
     close(pfd[1]);
     /* 就绪管道的写端父进程也不能留：留一份，服务死了读端照样等不到 EOF，
      * 于是"服务已经没了"看起来像"它还在准备"。 */
