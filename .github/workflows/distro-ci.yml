@@ -246,7 +246,10 @@ jobs:
           STATIC: ${{ matrix.static }}
         run: |
           set -eu
-          docker exec -e ARCH="$ARCH" -e STATIC="$STATIC" "$DISTRO_CONTAINER" sh -euc '
+          # DISTRO 也要传进去：容器里按发行版决定钉不钉 c2y。
+          # 漏传的话 set -u 会在第一处引用直接退出（"DISTRO: parameter not set"）。
+          docker exec -e ARCH="$ARCH" -e STATIC="$STATIC" -e DISTRO="$DISTRO" \
+            "$DISTRO_CONTAINER" sh -euc '
             test "$(uname -m)" = "$ARCH"
 
             run_one() {
