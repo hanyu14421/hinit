@@ -22,6 +22,12 @@ int svc_check_console(const config_t *cfg, char *err, size_t errlen);
 int svc_parse_fail_cond(const char *v, fail_cond_t *out, const char *fname, int lineno,
                         char *err, size_t errlen);
 
+/* dinit 的 load-options。 */
+int svc_parse_load_options(const char *v, service_t *s, const char *fname, int lineno,
+                           char *err, size_t errlen);
+int svc_prepare_load_env(config_t *cfg, int idx, char *err, size_t errlen);
+void svc_append_load_env(const config_t *cfg, int idx, char **e, int *k);
+
 /* dinit 的 `options = a b c`。已实现的照常生效（含 console 那几个）；
  * 不实现的报错，不静默忽略。返回 0 / -EINVAL。 */
 int svc_apply_options(service_t *s, const char *v, const char *fname, int lineno,

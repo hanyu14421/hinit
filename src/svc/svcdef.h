@@ -379,6 +379,9 @@ typedef struct service {
      * 而这两件事在审计时的分量完全不同。 */
     uid_t       run_uid;
     gid_t       run_gid;
+    /* dinit 的 load-options：export-passwd-vars / export-service-name。 */
+    bool        export_svc_name;
+    bool        export_passwd_vars;
     /* run-as 写的是名字时留一份。dinit 用名字会走 initgroups（把用户该有的
      * 附加组都给他），用纯数字则不动附加组；只记 uid/gid 的话这两条路
      * 就没法区分了。空串 = 没配或写的是数字。 */
@@ -484,13 +487,18 @@ typedef struct {
     char  depstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
     char  consstr[CFG_MAX_SERVICES][CFG_MAX_NAME];   /* consumer-of 的服务名 */
     char  envstr[CFG_MAX_SERVICES][CFG_MAX_ENV][CFG_MAX_ARG_LEN];
+    /* load-options 生成的变量（DINIT_SERVICE + export-passwd-vars 的六个）。
+     * 存在这里而不是每次启动现算：算错了要在加载期报出来，而不是等到
+     * 某个服务起不来的时候才从环境里反推。 */
+    char  envload[CFG_MAX_SERVICES][8][CFG_MAX_ARG_LEN];
+    int   nenvload[CFG_MAX_SERVICES];
     char  workdir[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  pidfile[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  chainto[CFG_MAX_ARG_LEN];
     char  sockpath[CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  logfile [CFG_MAX_SERVICES][CFG_MAX_ARG_LEN];
     char  befstr[CFG_MAX_SERVICES][CFG_MAX_DEPS][CFG_MAX_NAME];
-    char *envp  [CFG_MAX_SERVICES][CFG_MAX_ENV + 4];   /* 默认 3 + 配置 8 + NULL */
+    char *envp  [CFG_MAX_SERVICES][CFG_MAX_ENV + 12];  /* 默认 3 + 配置 8 + load-options 7 + NULL */
 
     /* 目录依赖：槽 0 = depends-on.d，槽 1 = waits-for.d。空串 = 没写。
      * 值是目录路径，相对 conf 所在目录；以 '/' 开头的按绝对路径。 */

@@ -715,3 +715,27 @@ enable 这一步 —— desired 就是唯一真相，改它即生效），但报
 
 服务名白名单加入了 `@`，`$1` 取 `@` 之后的部分。`/run/hinit/<name>.log` 和
 cgroup 目录用整串，所以同一份配置起多个实例不会互相覆盖。
+
+## `load-options`
+
+`load-options: load_option...`（空格分隔，多行累加）。两个值都实现了：
+
+| 值 | 效果 |
+|---|---|
+| `export-service-name` | 服务的环境里多一条 `DINIT_SERVICE=<服务名>`（实例名 `web@eth0` 整串） |
+| `export-passwd-vars` | `USER` / `LOGNAME` / `HOME` / `SHELL` / `UID` / `GID`，按 run-as 的 uid 反查 passwd（没写 run-as 就是 0） |
+
+优先级照 dinit：`load-options` 覆盖全局环境，但**服务自己的 `env` 覆盖它**。
+所以 `env = USER=alice` 时 `USER` 是 alice，其余五个变量仍来自 passwd。
+
+两个实现上的取舍：
+
+- **在加载期算好**，存在 `config_t.envload` 里，不是启动时现算。这样"这个 uid
+  不在 /etc/passwd 里"会在加载配置时报出来，而不是等到某个服务起不来、从环境
+  里反推。代价是 reload 时这一段要重算（`svc_prepare_load_env` 在
+  `cfg_build_envp` 之前调）。
+- **找不到账号就报错**，不回落 root 的常识值。一个配了 `run-as=alice` 的服务
+  拿到 `USER=root`，比加载失败难查得多。
+
+`export-passwd-vars` 依赖真实账号文件；只看 `/etc/passwd` 就够，静态构建里
+不碰 NSS（和 run-as 的后端选择同一套规则）。

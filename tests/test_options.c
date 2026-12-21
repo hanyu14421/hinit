@@ -98,9 +98,96 @@ static void t_options(void)
 }
 
 
+
+/* dinit 的 load-options：export-service-name / export-passwd-vars。
+ * 判据是"服务进程真的拿到这些变量"，所以查 envp，而不是查那个 bool。 */
+static int env_has(char **envp, const char *kv)
+{
+    for (int i = 0; envp && envp[i]; i++)
+        if (!strcmp(envp[i], kv)) return 1;
+    return 0;
+}
+
+static int env_prefix(char **envp, const char *pfx)
+{
+    const size_t n = strlen(pfx);
+    for (int i = 0; envp && envp[i]; i++)
+        if (!strncmp(envp[i], pfx, n)) return 1;
+    return 0;
+}
+
+static void t_load_options(void)
+{
+    static config_t cfg;
+    char err[256];
+
+    /* export-service-name：DINIT_SERVICE 就是服务名，实例名也带上 */
+    int r = cfg_parse(&cfg, 0, "web@eth0",
+        "type = process\ncommand = /bin/true\n"
+        "load-options = export-service-name\n", err, sizeof err);
+    OK(r == 0);
+    if (r == 0) OK(env_has(cfg.svcs[0].envp, "DINIT_SERVICE=web@eth0"));
+
+    /* export-passwd-vars：六个变量都进环境 */
+    r = cfg_parse(&cfg, 0, "p",
+        "type = process\ncommand = /bin/true\n"
+        "load-options = export-passwd-vars\n", err, sizeof err);
+    OK(r == 0);
+    if (r == 0) {
+        OK(env_prefix(cfg.svcs[0].envp, "USER="));
+        OK(env_prefix(cfg.svcs[0].envp, "LOGNAME="));
+        OK(env_prefix(cfg.svcs[0].envp, "HOME="));
+        OK(env_prefix(cfg.svcs[0].envp, "SHELL="));
+        OK(env_prefix(cfg.svcs[0].envp, "UID="));
+        OK(env_prefix(cfg.svcs[0].envp, "GID="));
+    }
+
+    /* 服务自己的 env 赢（dinit：load-options 覆盖全局，但 env-file 覆盖它） */
+    r = cfg_parse(&cfg, 0, "p",
+        "type = process\ncommand = /bin/true\n"
+        "load-options = export-passwd-vars\n"
+        "env = USER=alice\n", err, sizeof err);
+    OK(r == 0);
+    if (r == 0) {
+        OK(env_has(cfg.svcs[0].envp, "USER=alice"));
+        OK(!env_has(cfg.svcs[0].envp, "USER=root"));
+    }
+
+    /* 多行累加（和 options 一样是加法语义） */
+    r = cfg_parse(&cfg, 0, "p",
+        "type = process\ncommand = /bin/true\n"
+        "load-options = export-service-name\n"
+        "load-options = export-passwd-vars\n", err, sizeof err);
+    OK(r == 0);
+    if (r == 0) {
+        OK(env_has(cfg.svcs[0].envp, "DINIT_SERVICE=p"));
+        OK(env_prefix(cfg.svcs[0].envp, "USER="));
+    }
+
+    /* 不认识的值要报错，不静默接受 */
+    err[0] = '\0';
+    r = cfg_parse(&cfg, 0, "p",
+        "type = process\ncommand = /bin/true\n"
+        "load-options = export-everything\n", err, sizeof err);
+    OK(r < 0);
+    OK(err[0] != '\0');
+
+    /* 空值也是错：写了一个键却什么都不说要，多半是笔误 */
+    err[0] = '\0';
+    r = cfg_parse(&cfg, 0, "p",
+        "type = process\ncommand = /bin/true\nload-options =\n", err, sizeof err);
+    OK(r < 0);
+
+    /* 没写这个键时，环境里不该凭空多个 DINIT_SERVICE */
+    r = cfg_parse(&cfg, 0, "p", "type = process\ncommand = /bin/true\n", err, sizeof err);
+    OK(r == 0);
+    if (r == 0) OK(!env_prefix(cfg.svcs[0].envp, "DINIT_SERVICE="));
+}
+
 int main(void)
 {
     t_options();
+    t_load_options();
     printf("options: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

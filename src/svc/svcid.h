@@ -20,4 +20,9 @@ int  svc_lookup_id(const char *v, int is_uid, uid_t *uid, gid_t *gid);
 
 const char *svc_id_backend(void);
 
+/* uid → 名字 / 家目录 / shell（export-passwd-vars 用）。
+ * 返回 0，或 -ENOENT（这个 uid 不在 passwd 里）/ -EINVAL（文件格式坏了）。 */
+int  lookup_uid_info(uid_t uid, char *name, size_t nlen,
+                     char *home, size_t hlen, char *shell, size_t slen);
+
 #endif

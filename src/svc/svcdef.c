@@ -178,6 +178,7 @@ void cfg_build_envp(config_t *cfg, int idx)
     }
     for (int i = 0; i < nenv; i++)
         e[k++] = cfg->envstr[idx][i];
+    svc_append_load_env(cfg, idx, e, &k);
     e[k] = NULL;
 
     /* 组好之后必须回填：service_t::envp 是指向 config_t 自己缓冲的视图，
@@ -331,6 +332,8 @@ static int parse_body(config_t *cfg, int idx, const char *name, const char *body
     s->chain_to         = NULL;
     s->run_uid          = (uid_t)-1;
     s->run_gid          = (gid_t)-1;
+    s->export_svc_name  = false;
+    s->export_passwd_vars = false;
     s->run_user[0]      = '\0';
     s->nice             = INT_MIN;
     s->oom_adj          = INT_MIN;
@@ -931,6 +934,10 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
             else if (!strcmp(k, "start-interruptible"))   s->start_intr    = b;
             else                                          s->skippable     = b;
 
+        } else if (!strcmp(k, "load-options")) {
+            if (svc_parse_load_options(v, s, fname, lineno, err, errlen) < 0)
+                return -EINVAL;
+
         } else if (!strcmp(k, "failure-conditions")) {
             if (svc_parse_fail_cond(v, &s->fail_cond, fname, lineno, err, errlen) < 0)
                 return -EINVAL;
@@ -1171,6 +1178,7 @@ static int parse_lines(config_t *cfg, int idx, const char *name, const char *bod
     }
 
     (void)ctx->nenv;
+    if (svc_prepare_load_env(cfg, idx, err, errlen) < 0) return -EINVAL;
     cfg_build_envp(cfg, idx);
 
     /* 完整性只在顶层判。@include 进来的是片段 —— 一个只写

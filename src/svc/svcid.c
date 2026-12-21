@@ -133,3 +133,60 @@ const char *svc_id_backend(void)
 #endif
 }
 
+
+/* uid → passwd 条目里的名字 / 家目录 / 登录 shell。
+ * export-passwd-vars 要的是"服务运行身份"的那一套变量，所以这里按
+ * run-as 的 uid 反查。找不到就是找不到，不回落到 root 的常识值 ——
+ * 一个配了 run-as=alice 的服务拿到 USER=root，比加载失败难查得多。 */
+/* 截断拷贝。不用 snprintf("%s")：f[] 指向 64K 的 passwd 缓冲，gcc 有理由
+ * 认为它可能超出目标容量（-Wformat-truncation=2 会直接判死）。 */
+static void cp_trunc(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0;
+    for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    dst[i] = '\0';
+}
+
+int lookup_uid_info(uid_t uid, char *name, size_t nlen,
+                    char *home, size_t hlen, char *shell, size_t slen)
+{
+#ifdef HINIT_USE_NSS
+    struct passwd pw, *res = NULL;
+    char nbuf[4096];
+    if (getpwuid_r(uid, &pw, nbuf, sizeof nbuf, &res) == 0 && res) {
+        cp_trunc(name, nlen, pw.pw_name);
+        cp_trunc(home, hlen, pw.pw_dir ? pw.pw_dir : "/");
+        cp_trunc(shell, slen, pw.pw_shell ? pw.pw_shell : "/bin/sh");
+        return 0;
+    }
+#endif
+    char buf[65536];
+    const int n = prim_read_file("/etc/passwd", buf, sizeof buf);
+    if (n <= 0) return -ENOENT;
+
+    for (char *p = buf; p && *p; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *next = nl ? nl + 1 : NULL;
+
+        char *f[7];
+        int nf = 0;
+        f[nf++] = p;
+        for (char *q = p; *q && nf < 7; q++)
+            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+
+        /* 第 3 字段是 uid；家目录、shell 是第 6、7 字段 */
+        if (nf >= 7) {
+            unsigned long u = 0;
+            if (parse_uint(f[2], 0xfffffffeUL, &u) < 0) return -EINVAL;
+            if ((uid_t)u == uid) {
+                cp_trunc(name, nlen, f[0]);
+                cp_trunc(home, hlen, f[5]);
+                cp_trunc(shell, slen, f[6]);
+                return 0;
+            }
+        }
+        p = next;
+    }
+    return -ENOENT;
+}

@@ -1,5 +1,6 @@
 #include "svc/svccon.h"
 #include "svc/svclex.h"
+#include "svc/svcid.h"
 
 #include <errno.h>
 #include <unistd.h>
@@ -132,4 +133,88 @@ int svc_parse_fail_cond(const char *v, fail_cond_t *out, const char *fname, int 
     perr(err, errlen, fname, lineno,
          "failure-conditions 只接受 none|process-fails|process-stops，得到 '%s'", v);
     return -EINVAL;
+}
+
+/* dinit 的 load-options：load_option...（空格分隔，多行累加）。
+ * 只有两个值：export-passwd-vars、export-service-name。 */
+int svc_parse_load_options(const char *v, service_t *s, const char *fname, int lineno,
+                           char *err, size_t errlen)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", v);
+    char *save = NULL;
+    int n = 0;
+    for (char *t = strtok_r(buf, " \t", &save); t; t = strtok_r(NULL, " \t", &save)) {
+        if (!strcmp(t, "export-service-name"))       s->export_svc_name = true;
+        else if (!strcmp(t, "export-passwd-vars"))   s->export_passwd_vars = true;
+        else {
+            perr(err, errlen, fname, lineno,
+                 "load-options 里的 '%s' hinit 不实现（只有 export-passwd-vars 和 "
+                 "export-service-name）", t);
+            return -EINVAL;
+        }
+        n++;
+    }
+    if (!n) {
+        perr(err, errlen, fname, lineno, "load-options 是空的");
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* 把 load-options 生成的变量算好存进 cfg->envload。放在加载期做，是为了
+ * "这个 uid 不在 passwd 里"能在加载时报出来，而不是等到服务起不来才反推。 */
+int svc_prepare_load_env(config_t *cfg, int idx, char *err, size_t errlen)
+{
+    service_t *s = &cfg->svcs[idx];
+    int n = 0;
+    cfg->nenvload[idx] = 0;
+    if (!s->export_svc_name && !s->export_passwd_vars) return 0;
+
+    if (s->export_svc_name) {
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "DINIT_SERVICE=%s", s->name);
+        n++;
+    }
+    if (s->export_passwd_vars) {
+        /* run-as 没写就是 root（hinit 不切换身份）。 */
+        const uid_t u = (s->run_uid == (uid_t)-1) ? 0 : s->run_uid;
+        const gid_t g = (s->run_gid == (gid_t)-1) ? 0 : s->run_gid;
+        /* 三个缓冲都要能把 "KEY=" + 内容塞进一个 CFG_MAX_ARG_LEN 槽，
+         * 所以按槽定尺寸而不是按 POSIX 的路径上限 —— home 路径本来就
+         * 不可能长到 100 以上还当环境变量用。 */
+        char nm[48], hm[100], sh[96];
+        if (lookup_uid_info(u, nm, sizeof nm, hm, sizeof hm, sh, sizeof sh) < 0) {
+            snprintf(err, errlen,
+                     "export-passwd-vars 要查 uid %u，但 /etc/passwd 里没有它 —— "
+                     "这两个 load-options 的值依赖真实账号", (unsigned)u);
+            return -EINVAL;
+        }
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "USER=%s", nm);    n++;
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "LOGNAME=%s", nm); n++;
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "HOME=%s", hm);    n++;
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "SHELL=%s", sh);   n++;
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "UID=%u", (unsigned)u); n++;
+        snprintf(cfg->envload[idx][n], CFG_MAX_ARG_LEN, "GID=%u", (unsigned)g); n++;
+    }
+    cfg->nenvload[idx] = n;
+    return 0;
+}
+
+/* 把 envload 追加进 envp。服务自己的 env 优先 —— dinit 的口径是
+ * "load-options 覆盖全局环境，但可被服务自己的 env-file 覆盖"。 */
+void svc_append_load_env(const config_t *cfg, int idx, char **e, int *k)
+{
+    for (int i = 0; i < cfg->nenvload[idx]; i++) {
+        const char *kv = cfg->envload[idx][i];
+        const char *eq = strchr(kv, '=');
+        if (!eq) continue;
+        const size_t kl = (size_t)(eq - kv);
+        int over = 0;
+        for (int j = 0; j < CFG_MAX_ENV && cfg->envstr[idx][j][0]; j++)
+            if (!strncmp(cfg->envstr[idx][j], kv, kl) && cfg->envstr[idx][j][kl] == '=') {
+                over = 1;
+                break;
+            }
+        if (!over && *k < CFG_MAX_ENV + 11) e[(*k)++] = (char *)kv;
+    }
 }
