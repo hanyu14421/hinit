@@ -248,6 +248,24 @@ jobs:
           done
           exit 0
 
+      - name: strace 一个卡住的测试，看它到底等什么
+        # user 时间只有 0.002s 而 real 是 12s，说明 main 早就跑完了，
+        # 全在等某个系统调用，然后才 SIGILL。parse.c 里没有 TRAP/assert/abort，
+        # 所以那个 brk 不在 hinit 的代码里。
+        run: |
+          set +e
+          sudo apt-get install -y --no-install-recommends strace >/dev/null 2>&1
+          HWASAN_OPTIONS=halt_on_error=1 timeout 20 \
+            strace -f -tt -o /tmp/st.log build/test_parse >/dev/null 2>&1
+          echo "strace exit=$?" | tee -a evidence/preflight.log
+          echo "--- 最后 45 行 ---" | tee -a evidence/preflight.log
+          tail -45 /tmp/st.log | tee -a evidence/preflight.log
+          echo "--- syscall 计数 ---" | tee -a evidence/preflight.log
+          sed -E 's/^[0-9]+ +[0-9:.]+ +//' /tmp/st.log \
+            | sed -E 's/\(.*//' | sort | uniq -c | sort -rn | head -12 \
+            | tee -a evidence/preflight.log
+          exit 0
+
       - name: Test
         env:
           # 上一轮这里写的是 halt_on_error=0:abort_on_error=0，结果每个失败项
