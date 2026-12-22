@@ -299,6 +299,20 @@ jobs:
             run_one clang release
             ' 2>&1 | tee "evidence/$DISTRO-$ARCH-build.log"
 
+      # run-as 的外部后端这条路，单元测试里不搭（见 tests/test_svcid.c）。
+      # 只在 musl 上跑：glibc 构建走的是 file+nss，不是 nscd。
+      # 容器是 root 且 --privileged，所以走 direct 模式，不需要 chroot。
+      - name: run-as 走 nscd 端到端
+        if: matrix.libc == 'musl'
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          set -eu
+          docker exec -e DISTRO="$DISTRO" "$DISTRO_CONTAINER" sh -euc '
+            cd /work
+            MUSL_CC=gcc sh tools/check-nscd-e2e.sh
+          ' 2>&1 | tee "evidence/$DISTRO-$ARCH-nscd-e2e.log"
+
       - name: Verify static binary
         if: matrix.static
         run: |
