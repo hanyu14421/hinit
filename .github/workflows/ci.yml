@@ -236,12 +236,13 @@ jobs:
         # 等事件。这里绕开 meson 直接跑，计时、留 stderr、开 hwasan verbosity。
         run: |
           set +e
-          ls build/tests 2>/dev/null | tee -a evidence/preflight.log
+          find build -maxdepth 2 -type f -name 'test_*' | sort | tee -a evidence/preflight.log
           for t in test_parse test_sock test_reap; do
-            [ -x "build/tests/$t" ] || { echo "=== $t 不存在 ===" ; continue; }
-            echo "=== $t ===" | tee -a evidence/preflight.log
+            bin=$(find build -maxdepth 2 -type f -name "$t" | head -1)
+            [ -n "$bin" ] || { echo "=== $t 不存在 ===" ; continue; }
+            echo "=== $t ($bin) ===" | tee -a evidence/preflight.log
             { time HWASAN_OPTIONS=halt_on_error=1:verbosity=1 \
-                timeout 25 "build/tests/$t" ; } > /tmp/$t.out 2>&1
+                timeout 25 "$bin" ; } > /tmp/$t.out 2>&1
             echo "exit=$?" | tee -a evidence/preflight.log
             tail -60 /tmp/$t.out | tee -a evidence/preflight.log
           done
