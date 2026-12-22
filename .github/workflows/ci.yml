@@ -236,6 +236,7 @@ jobs:
         # 等事件。这里绕开 meson 直接跑，计时、留 stderr、开 hwasan verbosity。
         run: |
           set +e
+          ulimit -c 0
           find build -maxdepth 2 -type f -name 'test_*' | sort | tee -a evidence/preflight.log
           for t in test_parse test_sock test_reap; do
             bin=$(find build -maxdepth 2 -type f -name "$t" | head -1)
@@ -248,22 +249,27 @@ jobs:
           done
           exit 0
 
-      - name: strace 一个卡住的测试，看它到底等什么
-        # user 时间只有 0.002s 而 real 是 12s，说明 main 早就跑完了，
-        # 全在等某个系统调用，然后才 SIGILL。parse.c 里没有 TRAP/assert/abort，
-        # 所以那个 brk 不在 hinit 的代码里。
+      - name: 让 SIGILL 有 handler 接，顺手关掉 core dump
+        # strace 已经把话说死了：SIGILL 在启动 3ms 时就发了，进程 10 秒后才死，
+        # 这 10 秒全在写 core（hwasan 的地址空间巨大）。所以「10 秒超时」是
+        # 假象，程序根本没在等任何东西。
+        # 更关键的是 hwasan 只装了 SEGV/BUS/FPE/TRAP，没有 ILL，而它自己的
+        # 检查失败走的是 brk #0（SIGILL）—— 没人接，于是只剩裸 core，
+        # 一行 tag-mismatch 都打不出来。这里显式把 ILL 交给它。
         run: |
           set +e
-          sudo apt-get install -y --no-install-recommends strace >/dev/null 2>&1
-          HWASAN_OPTIONS=halt_on_error=1 timeout 20 \
-            strace -f -tt -o /tmp/st.log build/test_parse >/dev/null 2>&1
-          echo "strace exit=$?" | tee -a evidence/preflight.log
-          echo "--- 最后 45 行 ---" | tee -a evidence/preflight.log
-          tail -45 /tmp/st.log | tee -a evidence/preflight.log
-          echo "--- syscall 计数 ---" | tee -a evidence/preflight.log
-          sed -E 's/^[0-9]+ +[0-9:.]+ +//' /tmp/st.log \
-            | sed -E 's/\(.*//' | sort | uniq -c | sort -rn | head -12 \
-            | tee -a evidence/preflight.log
+          ulimit -c 0
+          echo "core limit: $(ulimit -c)" | tee -a evidence/preflight.log
+          for t in test_parse test_sock; do
+            [ -x "build/$t" ] || continue
+            echo "=== $t ===" | tee -a evidence/preflight.log
+            { time HWASAN_OPTIONS=handle_sigill=1:halt_on_error=1:verbosity=1 \
+                timeout 20 "build/$t" ; } > /tmp/$t.h.out 2>&1
+            echo "exit=$?" | tee -a evidence/preflight.log
+            grep -E 'sigaction for signal|tag-mismatch|ERROR|SUMMARY|READ of size|WRITE of size|is located' \
+              /tmp/$t.h.out | tee -a evidence/preflight.log
+            tail -25 /tmp/$t.h.out | tee -a evidence/preflight.log
+          done
           exit 0
 
       - name: Test
