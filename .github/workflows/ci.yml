@@ -231,6 +231,22 @@ jobs:
       - name: Build
         run: meson compile -C build -j"$(nproc)" 2>&1 | tee evidence/build.log
 
+      - name: 单跑最小测试，把 meson 吞掉的东西拿回来
+        # 纯解析的 test_parse 也要 10 秒并 SIGILL，说明时间花在启动段而不是
+        # 等事件。这里绕开 meson 直接跑，计时、留 stderr、开 hwasan verbosity。
+        run: |
+          set +e
+          ls build/tests 2>/dev/null | tee -a evidence/preflight.log
+          for t in test_parse test_sock test_reap; do
+            [ -x "build/tests/$t" ] || { echo "=== $t 不存在 ===" ; continue; }
+            echo "=== $t ===" | tee -a evidence/preflight.log
+            { time HWASAN_OPTIONS=halt_on_error=1:verbosity=1 \
+                timeout 25 "build/tests/$t" ; } > /tmp/$t.out 2>&1
+            echo "exit=$?" | tee -a evidence/preflight.log
+            tail -60 /tmp/$t.out | tee -a evidence/preflight.log
+          done
+          exit 0
+
       - name: Test
         env:
           # 上一轮这里写的是 halt_on_error=0:abort_on_error=0，结果每个失败项
