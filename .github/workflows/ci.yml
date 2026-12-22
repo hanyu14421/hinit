@@ -223,7 +223,12 @@ jobs:
           CC: clang
         run: |
           mkdir -p evidence
-          meson setup build --buildtype=debug -Dwerror=true \
+          # 必须是带优化的构建。arm64 的 hwasan 靠 irg/stg 给每个栈帧打 tag，
+          # -O0 下 clang 不生成这些打 tag 的指令，检查却照样插 —— 于是每处对
+          # 栈变量的检查都在拿没打 tag 的栈去比，第一处就 trap。实测定位到
+          # test_parse.c:66 那条 UOK（第一次碰 &v_）。preflight 用 -O1 编所以
+          # 一直是好的，差别只在这里。
+          meson setup build --buildtype=debugoptimized -Dwerror=true \
             -Dc_args=-fsanitize=hwaddress \
             -Dc_link_args=-fsanitize=hwaddress \
             2>&1 | tee evidence/configure.log
@@ -278,10 +283,16 @@ jobs:
           # 只剩一个 stderr 全空的裸 SIGILL —— 因为 hwasan 的 inline check 失败时
           # 走 brk #0，本该由它自己的 SIGILL handler 接管并打印 tag-mismatch，
           # 这两个选项让 handler 被绕过了。这里改回让它正常停并打印。
-          # exit_code 仍然避开 77（meson 的 SKIP），只保留这一条是为了让
-          # 真出问题时既不静默也不被当成跳过。
-          HWASAN_OPTIONS: halt_on_error=1:exit_code=86
-        run: meson test -C build --print-errorlogs --num-processes 1 2>&1 | tee evidence/test.log
+          # exit_code 仍然避开 77（meson 的 SKIP）。
+          # handle_sigill 必须显式给：hwasan 默认只装 SEGV/BUS/FPE/TRAP，
+          # 而它自己的检查失败走 brk #0（SIGILL）。没人接的话只剩裸 core，
+          # 连一行报告都打不出来 —— 之前看到的「空 stderr 的 SIGILL」就是这个。
+          HWASAN_OPTIONS: handle_sigill=1:halt_on_error=1:exit_code=86
+        run: |
+          # core dump 必须关：hwasan 的地址空间按 TB 算，一次 core 就把每个
+          # 失败项拖成 10 秒，看起来像超时，其实 3 毫秒就崩了。
+          ulimit -c 0
+          meson test -C build --print-errorlogs --num-processes 1 2>&1 | tee evidence/test.log
 
       - name: Upload evidence
         if: always()
