@@ -277,6 +277,22 @@ jobs:
           done
           exit 0
 
+      - name: 同一份源码手编一次，切开 meson flag 与编译器本身
+        run: |
+          set +e
+          ulimit -c 0
+          echo "--- meson 实际编译命令 ---" | tee -a evidence/preflight.log
+          ninja -C build -t commands build/test_parse 2>/dev/null | tail -3 \
+            | sed -E 's/ -o [^ ]+/ -o .../g' | tee -a evidence/preflight.log
+          echo "--- 手编同一份源码 ---" | tee -a evidence/preflight.log
+          clang -O2 -g -fsanitize=hwaddress -D_GNU_SOURCE -Isrc \
+            tests/test_parse.c src/core/parse.c -o /tmp/mparse 2>&1 | tail -5 \
+            | tee -a evidence/preflight.log
+          HWASAN_OPTIONS=handle_sigill=1:halt_on_error=1 /tmp/mparse > /tmp/mp.out 2>&1
+          echo "manual exit=$?" | tee -a evidence/preflight.log
+          tail -18 /tmp/mp.out | tee -a evidence/preflight.log
+          exit 0
+
       - name: Test
         env:
           # 上一轮这里写的是 halt_on_error=0:abort_on_error=0，结果每个失败项
