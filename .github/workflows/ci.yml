@@ -95,10 +95,13 @@ jobs:
     name: sanitizer / ${{ matrix.san }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    # memory 是探测项不是门：MSan 要求每块内存都先被 instrumented 代码写过，
+    # 而 glibc 不是 instrumented 的，只靠 interceptors 撑，误报是预期内的。
+    continue-on-error: ${{ matrix.san == 'memory' }}
     strategy:
       fail-fast: false
       matrix:
-        san: [address, undefined, leak]
+        san: [address, undefined, leak, thread, memory]
     steps:
       - uses: actions/checkout@v4
 
@@ -125,6 +128,12 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           LSAN_OPTIONS: exitcode=23:report_objects=1
+          # TSan 默认的退出码是 66，不是 meson 认作 SKIP 的 77 —— 这点反而是好事，
+          # 真报了就是 FAIL，不会被当成跳过。halt_on_error=0 让一次测试把问题报全。
+          TSAN_OPTIONS: halt_on_error=0
+          # 关键是 exit_code=86：MSan 历史上的默认退出码是 77，正好是 meson 的
+          # SKIP，会把「检测到问题」伪装成「跳过」。必须显式挪开。
+          MSAN_OPTIONS: halt_on_error=0:print_stacktrace=1:exit_code=86
         run: meson test -C build --print-errorlogs --num-processes 1 2>&1 | tee evidence/test.log
 
       - name: Upload evidence
@@ -132,6 +141,51 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sanitizer-${{ matrix.san }}
+          path: evidence/
+          if-no-files-found: warn
+
+  hwasan:
+    name: sanitizer / hwaddress (arm64)
+    # HWASan 要 aarch64 的 TBI 才成立，x86_64 上根本没有这个 sanitizer。
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    # 探测项：meson 的 b_sanitize 没有 hwaddress 这个值，只能手写 c_args；
+    # 而且 instrumented 代码与未 instrumented 的 glibc 混跑，行为还没观察够，
+    # 先当观测而不是门禁。
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm meson ninja-build pkg-config
+
+      - name: Configure
+        env:
+          CC: clang
+        run: |
+          mkdir -p evidence
+          meson setup build --buildtype=debug -Dwerror=true \
+            -Dc_args=-fsanitize=hwaddress \
+            -Dc_link_args=-fsanitize=hwaddress \
+            2>&1 | tee evidence/configure.log
+
+      - name: Build
+        run: meson compile -C build -j"$(nproc)" 2>&1 | tee evidence/build.log
+
+      - name: Test
+        env:
+          # 同 MSan：历史上的默认退出码 77 正是 meson 的 SKIP，必须挪到 86。
+          HWASAN_OPTIONS: halt_on_error=0:abort_on_error=0:exit_code=86
+        run: meson test -C build --print-errorlogs --num-processes 1 2>&1 | tee evidence/test.log
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-hwaddress
           path: evidence/
           if-no-files-found: warn
 
