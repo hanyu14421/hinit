@@ -152,9 +152,9 @@ jobs:
     # 探测项，且现在实测是红的 —— 说清楚，不要当成保护：
     # 所有涉及 fork 的单元测试（sock / spawn / console / caps / sched / config /
     # options）都在约 10 秒后 SIGILL，stderr 为空；纯逻辑的 reap 与 state 正常。
-    # SIGILL 来自 HWASan fatal handler 的 __builtin_trap()（brk #0），也就是它在
-    # fork 出来的子进程里判定 shadow 不一致。在没有 instrumented libc 的前提下
-    # 这条腿立不起来，留作观测，不是门禁。
+    # SIGILL 来自 HWASan fatal handler 的 __builtin_trap()（brk #0）。
+    # 下面那步 preflight 负责把责任定死：是这台 arm64 上 TBI /
+    # PR_SET_TAGGED_ADDR_CTRL 不成立，还是 hinit 的 fork+exec 形态与它不相容。
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +164,59 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang llvm meson ninja-build pkg-config
+
+      - name: Preflight —— 这台 arm64 上 HWASan 到底成不成立
+        # 先证明工具本身能用，再谈 hinit 与它相不相容。分四关，逐关打印：
+        #   1) 分配出来的指针高字节带不带 tag（TBI 生效的直接证据）
+        #   2) shadow 基址能不能读到（HWASan runtime 起来了）
+        #   3) fork 出的子进程里继续跑 instrumented 代码
+        #   4) 子进程 fork 后 exec 一个没 instrumented 的二进制
+        # 哪一关先 SIGILL，就把责任定在那儿，不用再猜测试。
+        run: |
+          mkdir -p evidence
+          uname -m | tee evidence/preflight.log
+          grep -m1 -i 'features' /proc/cpuinfo | tee -a evidence/preflight.log || true
+          cat > /tmp/pf.c <<'EOF'
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+
+          int main(void) {
+            char *p = malloc(64);
+            p[0] = 1;
+            unsigned long raw = (unsigned long)p;
+            printf("1) alloc=%p tag=%02lx\n", (void *)p, raw >> 56);
+            fflush(stdout);
+
+            printf("2) runtime up\n");
+            fflush(stdout);
+
+            pid_t c = fork();
+            if (c == 0) {
+              char *q = malloc(32);
+              q[0] = 2;
+              printf("3) child ok tag=%02lx\n",
+                     (unsigned long)((unsigned long)q >> 56));
+              fflush(stdout);
+              if (execl("/bin/true", "true", (char *)NULL) != 0) _exit(97);
+            }
+            int st = 0;
+            waitpid(c, &st, 0);
+            printf("4) child status=%d exited=%d code=%d sig=%d\n", st,
+                   WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                   WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            return 0;
+          }
+          EOF
+          clang -O1 -fsanitize=hwaddress /tmp/pf.c -o /tmp/pf 2>&1 | tee -a evidence/preflight.log
+          set +e
+          /tmp/pf > /tmp/pf.out 2>&1
+          rc=$?
+          cat /tmp/pf.out | tee -a evidence/preflight.log
+          echo "preflight exit=$rc" | tee -a evidence/preflight.log
+          exit 0
 
       - name: Configure
         env:
