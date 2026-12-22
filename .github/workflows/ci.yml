@@ -111,6 +111,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang llvm meson ninja-build pkg-config
 
+      - name: 这台 CPU 有没有 FEAT_MTE
+        id: mte
+        run: |
+          if grep -qw mte /proc/cpuinfo; then
+            echo "has=1" >> "$GITHUB_OUTPUT"
+            echo "有 MTE，继续"
+          else
+            echo "has=0" >> "$GITHUB_OUTPUT"
+            echo "::notice title=跳过 hwasan::CPU 没有 FEAT_MTE，irg/stg 会 SIGILL，这条腿在这台机器上物理上跑不了"
+          fi
+
       - name: Configure
         env:
           CC: clang
@@ -149,12 +160,14 @@ jobs:
     # HWASan 要 aarch64 的 TBI 才成立，x86_64 上根本没有这个 sanitizer。
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
-    # 探测项，且现在实测是红的 —— 说清楚，不要当成保护：
-    # 所有涉及 fork 的单元测试（sock / spawn / console / caps / sched / config /
-    # options）都在约 10 秒后 SIGILL，stderr 为空；纯逻辑的 reap 与 state 正常。
-    # SIGILL 来自 HWASan fatal handler 的 __builtin_trap()（brk #0）。
-    # 下面那步 preflight 负责把责任定死：是这台 arm64 上 TBI /
-    # PR_SET_TAGGED_ADDR_CTRL 不成立，还是 hinit 的 fork+exec 形态与它不相容。
+    # 这一腿在本 runner 上是跳过的，原因不是配置，是硬件：
+    # GitHub 的 ubuntu-24.04-arm（Cobalt 100）没有 FEAT_MTE，而 arm64 的 hwasan
+    # 给栈打 tag 用的 irg / stg 是 MTE 指令。没有 MTE 去执行 irg 就是 ILL_ILLOPC，
+    # 表现成「每个测试都在各自第一处栈访问上 SIGILL」。手编同一份源码同样复现，
+    # 与 meson flag 无关；preflight 之所以一直是绿的，是因为 -O1 把栈帧优化没了。
+    # 所以下面先检测 /proc/cpuinfo 里的 mte：有就跑，没有就明确跳过并打印证据，
+    # 绝不伪装成绿。要在 CI 里真跑 hwasan，需要自建带 MTE 的 arm64 runner，
+    # 或者用 qemu-aarch64 -cpu max 模拟。
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -219,6 +232,7 @@ jobs:
           exit 0
 
       - name: Configure
+        if: steps.mte.outputs.has == '1'
         env:
           CC: clang
         run: |
@@ -234,9 +248,11 @@ jobs:
             2>&1 | tee evidence/configure.log
 
       - name: Build
+        if: steps.mte.outputs.has == '1'
         run: meson compile -C build -j"$(nproc)" 2>&1 | tee evidence/build.log
 
       - name: 单跑最小测试，把 meson 吞掉的东西拿回来
+        if: steps.mte.outputs.has == '1'
         # 纯解析的 test_parse 也要 10 秒并 SIGILL，说明时间花在启动段而不是
         # 等事件。这里绕开 meson 直接跑，计时、留 stderr、开 hwasan verbosity。
         run: |
@@ -255,6 +271,7 @@ jobs:
           exit 0
 
       - name: 让 SIGILL 有 handler 接，顺手关掉 core dump
+        if: steps.mte.outputs.has == '1'
         # strace 已经把话说死了：SIGILL 在启动 3ms 时就发了，进程 10 秒后才死，
         # 这 10 秒全在写 core（hwasan 的地址空间巨大）。所以「10 秒超时」是
         # 假象，程序根本没在等任何东西。
@@ -278,6 +295,7 @@ jobs:
           exit 0
 
       - name: 同一份源码手编一次，切开 meson flag 与编译器本身
+        if: steps.mte.outputs.has == '1'
         run: |
           set +e
           ulimit -c 0
@@ -294,6 +312,7 @@ jobs:
           exit 0
 
       - name: Test
+        if: steps.mte.outputs.has == '1'
         env:
           # 上一轮这里写的是 halt_on_error=0:abort_on_error=0，结果每个失败项
           # 只剩一个 stderr 全空的裸 SIGILL —— 因为 hwasan 的 inline check 失败时
