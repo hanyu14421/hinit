@@ -111,17 +111,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang llvm meson ninja-build pkg-config
 
-      - name: 这台 CPU 有没有 FEAT_MTE
-        id: mte
-        run: |
-          if grep -qw mte /proc/cpuinfo; then
-            echo "has=1" >> "$GITHUB_OUTPUT"
-            echo "有 MTE，继续"
-          else
-            echo "has=0" >> "$GITHUB_OUTPUT"
-            echo "::notice title=跳过 hwasan::CPU 没有 FEAT_MTE，irg/stg 会 SIGILL，这条腿在这台机器上物理上跑不了"
-          fi
-
       - name: Configure
         env:
           CC: clang
@@ -230,6 +219,17 @@ jobs:
           cat /tmp/pf.out | tee -a evidence/preflight.log
           echo "preflight exit=$rc" | tee -a evidence/preflight.log
           exit 0
+
+      - name: 这台 CPU 有没有 FEAT_MTE
+        id: mte
+        run: |
+          if grep -qw mte /proc/cpuinfo; then
+            echo "has=1" >> "$GITHUB_OUTPUT"
+            echo "有 MTE，继续"
+          else
+            echo "has=0" >> "$GITHUB_OUTPUT"
+            echo "::notice title=跳过 hwasan::CPU 没有 FEAT_MTE，irg/stg 会 SIGILL，这条腿在这台机器上物理上跑不了"
+          fi
 
       - name: Configure
         if: steps.mte.outputs.has == '1'
