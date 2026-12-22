@@ -40,18 +40,37 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ---- 选运行方式 -------------------------------------------------------------
+# 关键：先确认手上有能产出 musl 二进制的编译器，再谈在哪跑。原来的写法先看
+# root 与 /run，结果在任何 root 容器里都会选中 direct，然后拿 musl-gcc 去编，
+# 在 alpine 上就是「musl-gcc: not found」——而这本来该是 skip。
 if [ -n "$CHROOT_ROOT" ] && [ -x "$CHROOT_ROOT/usr/bin/gcc" ]; then
         MODE=chroot
         R=$CHROOT_ROOT
         SOCK=$T/nc.sock
-elif [ "$(id -u)" = 0 ] && mkdir -p /var/run/nscd 2>/dev/null; then
-        MODE=direct
-        SOCK=/var/run/nscd/socket
-elif command -v "$MUSL_CC" >/dev/null 2>&1; then
-        MODE=ns
-        SOCK=$T/nc.sock
 else
-        skip "既没有可用的 CHROOT_ROOT，也不是 root，也没有 $MUSL_CC"
+        if ! command -v "$MUSL_CC" >/dev/null 2>&1; then
+                # musl 系统上的 cc 本身就产出 musl 二进制，不必非叫 musl-gcc。
+                if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+                        MUSL_CC=cc
+                else
+                        skip "没有 musl 编译器：musl-gcc、musl 系统上的 cc、CHROOT_ROOT 都没有"
+                fi
+        fi
+
+        # 名字对不算数，得看它真产出什么。
+        machine=$("$MUSL_CC" -dumpmachine 2>/dev/null || echo unknown)
+        case $machine in
+        *musl*) ;;
+        *) skip "$MUSL_CC 产出的是 $machine，不是 musl" ;;
+        esac
+
+        if [ "$(id -u)" = 0 ] && mkdir -p /var/run/nscd 2>/dev/null; then
+                MODE=direct
+                SOCK=/var/run/nscd/socket
+        else
+                MODE=ns
+                SOCK=$T/nc.sock
+        fi
 fi
 
 # ---- 选服务端 ---------------------------------------------------------------

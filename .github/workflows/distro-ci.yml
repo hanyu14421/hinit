@@ -311,7 +311,7 @@ jobs:
           docker exec -e DISTRO="$DISTRO" "$DISTRO_CONTAINER" sh -euc '
             cd /work
             MUSL_CC=gcc sh tools/check-nscd-e2e.sh
-          ' 2>&1 | tee "evidence/$DISTRO-$ARCH-nscd-e2e.log"
+          ' 2>&1 | tee "evidence/$DISTRO-nscd-e2e.log"
 
       - name: Verify static binary
         if: matrix.static
