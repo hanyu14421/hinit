@@ -149,9 +149,12 @@ jobs:
     # HWASan 要 aarch64 的 TBI 才成立，x86_64 上根本没有这个 sanitizer。
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
-    # 探测项：meson 的 b_sanitize 没有 hwaddress 这个值，只能手写 c_args；
-    # 而且 instrumented 代码与未 instrumented 的 glibc 混跑，行为还没观察够，
-    # 先当观测而不是门禁。
+    # 探测项，且现在实测是红的 —— 说清楚，不要当成保护：
+    # 所有涉及 fork 的单元测试（sock / spawn / console / caps / sched / config /
+    # options）都在约 10 秒后 SIGILL，stderr 为空；纯逻辑的 reap 与 state 正常。
+    # SIGILL 来自 HWASan fatal handler 的 __builtin_trap()（brk #0），也就是它在
+    # fork 出来的子进程里判定 shadow 不一致。在没有 instrumented libc 的前提下
+    # 这条腿立不起来，留作观测，不是门禁。
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
