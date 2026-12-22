@@ -233,8 +233,13 @@ jobs:
 
       - name: Test
         env:
-          # 同 MSan：历史上的默认退出码 77 正是 meson 的 SKIP，必须挪到 86。
-          HWASAN_OPTIONS: halt_on_error=0:abort_on_error=0:exit_code=86
+          # 上一轮这里写的是 halt_on_error=0:abort_on_error=0，结果每个失败项
+          # 只剩一个 stderr 全空的裸 SIGILL —— 因为 hwasan 的 inline check 失败时
+          # 走 brk #0，本该由它自己的 SIGILL handler 接管并打印 tag-mismatch，
+          # 这两个选项让 handler 被绕过了。这里改回让它正常停并打印。
+          # exit_code 仍然避开 77（meson 的 SKIP），只保留这一条是为了让
+          # 真出问题时既不静默也不被当成跳过。
+          HWASAN_OPTIONS: halt_on_error=1:exit_code=86
         run: meson test -C build --print-errorlogs --num-processes 1 2>&1 | tee evidence/test.log
 
       - name: Upload evidence
